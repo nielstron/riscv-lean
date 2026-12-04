@@ -83,7 +83,7 @@ def wild (rs : List Region) (s : State) : Option String :=
 
 /-- Record in `M` the bytes the instruction executed in `s` (giving `s'`) may have written: its
 write accesses. `exec` changes memory nowhere else, so `s'.mem` and `(record s s' M).read` agree
-everywhere. -/
+everywhere (`record_read` in `Frame.lean`). -/
 def record (s s' : State) (M : Mem) : Mem :=
   match fetch s with
   | none => M
