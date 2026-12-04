@@ -12,7 +12,7 @@ Usage: `lake exe envtest`
 def main : IO UInt32 := do
   let mut failed := false
   for t in cases do
-    let rs := runAll t.code t.wi
+    let rs ← t.run
     let mut ok := true
     for (o, why) in rs do
       let want := t.expect.orElse fun _ => o

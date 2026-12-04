@@ -56,13 +56,15 @@ def atPath (nr dirfdIdx pathIdx : Nat) : SysM ByteSeq := do
   unless (← argFd dirfdIdx) = AT_FDCWD do unsupported nr "dirfd other than AT_FDCWD"
   readCString nr (← argNat pathIdx)
 
-/-- Run a path command after the confinement check of `paths` (and E1 for `rmdir`/`rename`). -/
-def fsCmd (nr : Nat) (cmd : ty_os_command) (paths : List ByteSeq) (e1 : Bool := false) :
+/-- Run a path command after the confinement check of `paths` (and exclusions E1 and E3 for
+`rmdir`/`rename`). -/
+def fsCmd (nr : Nat) (cmd : ty_os_command) (paths : List ByteSeq) (rmdirOrRename : Bool := false) :
     SysM (error_or_value ret_value) := do
   let os ← os
   for p in paths do
     if let some why := escape os cmd p then unsupported nr why
-  if e1 then
+  if rmdirOrRename && paths.any finalDot then unsupported nr "E3: rmdir/rename of a path ending in . or .."
+  if rmdirOrRename then
     let cwd := (lookup_per_process_state os pid1).pps_cwd
     for p in paths do
       let rn : res_name dh_dir_ref dh_file_ref := process_path os.oss_env os.oss_fs_state cwd cmd (cs p)
@@ -77,9 +79,11 @@ def retEv (nr : Nat) : error_or_value ret_value → SysM Unit
   | .Value v => unsupported nr s!"unexpected result {repr v}"
   | .Error e => retErr nr e
 
-def regionOfBrk (w : World) : List Region :=
-  (w.regions.filter fun r => r.lo != w.brkBase) ++
-    (if w.brkCur > w.brkBase then [⟨w.brkBase, w.brkCur, true, true, false⟩] else [])
+/-- Map `[lo, hi)` afresh: replace whatever was mapped there by zeroed memory with `r`'s
+permissions. -/
+def mapFresh (lo hi : Nat) (perm : Region) : SysM Unit := do
+  modifyWorld fun w => { w with regions := carve w.regions lo hi ++ [{ perm with lo, hi }] }
+  setMem ((← get).mem.zero lo hi)
 
 end SysM
 
@@ -186,8 +190,11 @@ def fstat (nr : Nat) (fd : Int) (buf : Nat) : SysM Unit := do
     writeBytes buf (← encodeStat nr st)
     ret 0
 
-def pageUp (n : Nat) : Nat := (n + 4095) / 4096 * 4096
+def pageUp (n : Nat) : Nat := (n + pageSize - 1) / pageSize * pageSize
 
+/-- `brk`: the heap is mapped page by page from `brkBase` up to the page end of the break
+(`mm/mmap.c`, `brk`). Growing fails (the old break is returned) when it would exceed the limit or
+overlap another mapping. -/
 def brk (nr : Nat) (addr : Nat) : SysM Unit := do
   let w ← world
   if addr < w.brkCur then
@@ -195,36 +202,60 @@ def brk (nr : Nat) (addr : Nat) : SysM Unit := do
     else unsupported nr "shrinking brk"
   else if addr > w.brkBase + w.cfg.brkLimit then ret w.brkCur
   else
-    let w := { w with brkCur := addr }
-    setWorld { w with regions := regionOfBrk w }
+    let oldEnd := pageUp w.brkCur
+    let newEnd := pageUp addr
+    if newEnd > oldEnd && overlaps w.regions oldEnd newEnd then ret w.brkCur else
+    if newEnd > oldEnd then mapFresh oldEnd newEnd ⟨0, 0, true, true, false⟩
+    modifyWorld fun w => { w with brkCur := addr }
     ret addr
 
 open LinuxAbi in
-def mmap (nr : Nat) (len prot flags : Nat) (fd : Int) : SysM Unit := do
-  -- MAP_PRIVATE | MAP_ANONYMOUS, fd = -1, no hint semantics (the address is not observed)
-  unless flags = MAP_PRIVATE ||| MAP_ANONYMOUS && fd = -1 do
-    unsupported nr "mmap other than anonymous private"
+/-- Anonymous private `mmap`. Without `MAP_FIXED` the address is the first free range at or above
+`mmapNext` (the hint is ignored, as Linux may; the address is not observed). With `MAP_FIXED` the
+range replaces whatever was mapped there. -/
+def mmap (nr : Nat) (addr len prot flags : Nat) (fd : Int) : SysM Unit := do
+  let fixed := flags &&& MAP_FIXED != 0
+  unless flags ^^^ (flags &&& MAP_FIXED) = MAP_PRIVATE ||| MAP_ANONYMOUS && fd = -1 do
+    unsupported nr s!"mmap other than anonymous private: flags {flags} fd {fd}"
   unless prot ||| (PROT_READ ||| PROT_WRITE ||| PROT_EXEC) = PROT_READ ||| PROT_WRITE ||| PROT_EXEC do
     unsupported nr "mmap prot"
   if len = 0 then retErr nr .EINVAL else
-  let w ← world
-  let a := w.mmapNext
   let n := pageUp len
-  -- fresh addresses only: memory there was never accessible, so it is still zero
-  setWorld { w with mmapNext := a + n,
-                    regions := w.regions ++ [⟨a, a + n, prot &&& PROT_READ != 0,
-                      prot &&& PROT_WRITE != 0, prot &&& PROT_EXEC != 0⟩] }
-  ret a
+  let perm : Region := ⟨0, 0, prot &&& PROT_READ != 0, prot &&& PROT_WRITE != 0, prot &&& PROT_EXEC != 0⟩
+  if fixed then
+    if addr % pageSize != 0 then retErr nr .EINVAL else
+    if addr + n > stackTop - stackSize then unsupported nr "MAP_FIXED near the stack or beyond" else
+    mapFresh addr (addr + n) perm
+    ret addr
+  else
+    let w ← world
+    let rec free (fuel a : Nat) : Nat :=
+      match fuel, w.regions.find? (fun r => r.lo < a + n && a < r.hi) with
+      | fuel + 1, some r => free fuel (pageUp r.hi)
+      | _, _ => a
+    let a := free (w.regions.length + 1) w.mmapNext
+    if a + n > stackTop - stackSize then unsupported nr "mmap: address space exhausted" else
+    mapFresh a (a + n) perm
+    modifyWorld fun w => { w with mmapNext := a + n }
+    ret a
 
+/-- `munmap` of a page-aligned range: whatever is mapped there is unmapped. -/
 def munmap (nr : Nat) (addr len : Nat) : SysM Unit := do
-  let w ← world
-  let hi := addr + pageUp len
-  if w.regions.any (fun r => r.lo = addr && r.hi = hi && addr ≥ w.brkBase + w.cfg.brkLimit) then
-    setWorld { w with regions := w.regions.filter fun r => !(r.lo = addr && r.hi = hi) }
-    ret 0
-  else unsupported nr "munmap of something other than a whole mmap region"
+  if addr % pageSize != 0 || len = 0 then retErr nr .EINVAL else
+  modifyWorld fun w => { w with regions := carve w.regions addr (addr + pageUp len) }
+  ret 0
 
 end Sys
+
+/-- The process id, which is also the id of its only thread: chosen once (at the first query) among
+the positive `pid_t` values, since Linux allocates it at run time. -/
+def tid : SysM Nat := do
+  match (← world).pid with
+  | some p => return p
+  | none =>
+    let p := 1 + (← choice) % (2 ^ 31 - 1)
+    modifyWorld fun w => { w with pid := some p }
+    return p
 
 open Sys LinuxAbi in
 /-- The handler of each modeled system call, by number. -/
@@ -235,6 +266,7 @@ def handlers (nr : Nat) : List (Nat × SysM Unit) := [
     let flags := flags0 ^^^ (flags0 &&& O_LARGEFILE)
     unless flags ||| openFlagsModeled = openFlagsModeled do unsupported nr s!"open flags {flags}"
     if flags &&& O_ACCMODE = O_ACCMODE then unsupported nr "access mode 3"
+    if flags &&& O_CREAT != 0 && flags &&& O_DIRECTORY != 0 then unsupported nr "E2: O_CREAT with O_DIRECTORY"
     let modeArg ← argNat 3
     let mode := if flags &&& O_CREAT ≠ 0 then some (file_perm.File_perm (modeArg % 0o10000).toUInt32) else none
     retEv nr (← fsCmd nr (.OS_OPEN (cs path) flags.toUInt32 mode) [path])
@@ -304,14 +336,14 @@ def handlers (nr : Nat) : List (Nat × SysM Unit) := [
     let path ← atPath nr 0 1
     let flags ← argNat 2
     if flags = 0 then retEv nr (← fsCmd nr (.OS_UNLINK (cs path)) [path])
-    else if flags = AT_REMOVEDIR then retEv nr (← fsCmd nr (.OS_RMDIR (cs path)) [path] (e1 := true))
+    else if flags = AT_REMOVEDIR then retEv nr (← fsCmd nr (.OS_RMDIR (cs path)) [path] (rmdirOrRename := true))
     else unsupported nr "unlinkat flags"
 ),
   (SYS_renameat2, do -- renameat2(olddirfd, oldpath, newdirfd, newpath, flags)
     let src ← atPath nr 0 1
     let dst ← atPath nr 2 3
     unless (← argNat 4) = 0 do unsupported nr "renameat2 flags"
-    retEv nr (← fsCmd nr (.OS_RENAME (cs src) (cs dst)) [src, dst] (e1 := true))
+    retEv nr (← fsCmd nr (.OS_RENAME (cs src) (cs dst)) [src, dst] (rmdirOrRename := true))
 ),
   (SYS_linkat, do -- linkat(olddirfd, oldpath, newdirfd, newpath, flags)
     let src ← atPath nr 0 1
@@ -362,20 +394,64 @@ def handlers (nr : Nat) : List (Nat × SysM Unit) := [
   (SYS_umask, do -- umask(mask)
     retEv nr (← sibyl nr (.OS_UMASK (.File_perm ((← argNat 0) % 0o1000).toUInt32)))
 ),
-  (SYS_ioctl, do -- ioctl(fd, request, ...): only TIOCGWINSZ on a standard stream (a pipe: ENOTTY)
+  (SYS_ioctl, do -- ioctl(fd, request, ...): only TIOCGWINSZ, the terminal query (as in isatty)
+    -- nothing is a terminal: the standard streams are pipes, the rest files and directories
     let fd ← argFd 0
-    if (← argNat 1) % 2 ^ 32 = TIOCGWINSZ && fd ≥ 0 && (← isStream fd.toNat) then retErr nr .ENOTTY
-    else unsupported nr "ioctl"
+    let req := (← argNat 1) % 2 ^ 32
+    unless req = TIOCGWINSZ do unsupported nr s!"ioctl request {req}"
+    let pps := lookup_per_process_state (← os) pid1
+    if fd ≥ 0 && (fmap_lookup pps.pps_fd_table (.FD fd.toNat)).isSome then retErr nr .ENOTTY
+    else retErr nr .EBADF
 ),
   (SYS_brk, do
     brk nr (← argNat 0)
 ),
   (SYS_mmap, do
-    mmap nr (← argNat 1) (← argNat 2) (← argNat 3) (← argFd 4)
+    mmap nr (← argNat 0) (← argNat 1) ((← argNat 2) % 2 ^ 32) ((← argNat 3) % 2 ^ 32) (← argFd 4)
 ),
   (SYS_munmap, do
     munmap nr (← argNat 0) (← argNat 1)
 ),
+  (SYS_fcntl, do -- fcntl(fd, cmd, arg) (fs/fcntl.c): F_GETFD, F_SETFD, F_GETFL, F_SETFL
+    let fd ← argFd 0
+    let cmd := (← argNat 1) % 2 ^ 32
+    let arg := (← argNat 2) % 2 ^ 32
+    let o ← os
+    let pps := lookup_per_process_state o pid1
+    let some fds := (if fd ≥ 0 then fmap_lookup pps.pps_fd_table (.FD fd.toNat) else none)
+      | retErr nr .EBADF
+    let setFd (fds' : fd_state) : SysM Unit := do
+      let pps' := { pps with pps_fd_table := fmap_update pps.pps_fd_table (.FD fd.toNat, fds') }
+      setOs { o with oss_pid_table := fmap_update o.oss_pid_table (pid1, pps') }
+    if cmd = F_GETFD then ret (if fds.fds_FD_CLOEXEC then FD_CLOEXEC else 0)
+    else if cmd = F_SETFD then setFd { fds with fds_FD_CLOEXEC := arg &&& FD_CLOEXEC != 0 }; ret 0
+    else if cmd = F_GETFL || cmd = F_SETFL then
+      if ← isStream fd.toNat then unsupported nr "file status flags of a standard stream"
+      let some fid := fmap_lookup o.oss_fid_table fds.fds_fid | unsupported nr "fd without open file"
+      if cmd = F_GETFL then
+        -- f_flags: the open flags with O_LARGEFILE (forced on 64-bit by openat), without O_CLOEXEC
+        -- (build_open_flags) and O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC (do_dentry_open)
+        let fl := (linux_arch_int_of_open_flags fid.fids_oflags).toNat ||| O_LARGEFILE
+        let dropped := O_CLOEXEC ||| O_CREAT ||| O_EXCL ||| O_NOCTTY ||| O_TRUNC
+        ret (fl ^^^ (fl &&& dropped))
+      else
+        -- setfl: only SETFL_MASK = O_APPEND | O_NONBLOCK | O_NDELAY | O_DIRECT | O_NOATIME changes
+        -- (O_NDELAY = O_NONBLOCK here); O_DIRECT and O_NOATIME are not modeled, nor is FASYNC
+        if arg &&& (O_DIRECT ||| O_NOATIME ||| FASYNC) != 0 then unsupported nr "F_SETFL with O_DIRECT, O_NOATIME or FASYNC"
+        let set (f : open_flag) (on : Bool) (fl : Finset open_flag) :=
+          let fl := finset_filter (· != f) fl
+          if on then finset_insert f fl else fl
+        let fl := fid.fids_oflags |> set .O_APPEND (arg &&& O_APPEND != 0)
+          |> set .O_NONBLOCK (arg &&& (O_NONBLOCK ||| O_NDELAY) != 0)
+        let fid' := { fid with fids_oflags := fl }
+        setOs { o with oss_fid_table := fmap_update o.oss_fid_table (fds.fds_fid, fid') }
+        ret 0
+    else unsupported nr s!"fcntl command {cmd}"),
+  (SYS_set_tid_address, do -- set_tid_address(tidptr): the thread id
+    -- (the pointer is used when the thread exits, after which nothing more is observed)
+    ret (← tid)),
+  (SYS_gettid, do ret (← tid)),
+  (SYS_getpid, do ret (← tid)),
   (SYS_exit, do finish (.exit ((← argNat 0) % 256).toUInt8) "exit"),
   (SYS_exit_group, do finish (.exit ((← argNat 0) % 256).toUInt8) "exit_group")]
 

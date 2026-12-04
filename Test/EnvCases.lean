@@ -1,4 +1,4 @@
-import RISCV.User.Env.Run
+import RISCV.User.Env.Elf
 import Test.EnvPrograms
 
 /-!
@@ -12,7 +12,7 @@ open RV64.User.Env Sibyl
 def codeBase : Nat := 0x10000
 
 def image (code : List UInt8) : Image :=
-  { segments := [(codeBase, code, ⟨codeBase, codeBase + code.length, true, false, true⟩)],
+  { segments := [(codeBase, ⟨code.toArray⟩, ⟨codeBase, codeBase + code.length, true, false, true⟩)],
     entry := codeBase }
 
 def str (s : String) : ByteSeq := s.toUTF8.toList
@@ -23,9 +23,9 @@ def streams : List Choices :=
   [⟨fun _ => 0⟩, ⟨fun i => i⟩] ++
     (List.range 4).map fun seed => ⟨fun i => (i * 2654435761 + seed * 40503 + 12345) % 1000003⟩
 
-def runAll (code : List UInt8) (wi : WorldInput) : List (Option Observation × String) :=
+def runAll (img : Image) (wi : WorldInput) (fuel : Nat := 100000) : List (Option Observation × String) :=
   streams.map fun c =>
-    match runImage (image code) wi c 100000 with
+    match runImage img wi c fuel with
     | r@(.done _ _ why) => (Observe r, why)
     | .timeout => (none, "timeout")
 
@@ -33,10 +33,22 @@ def emptyTree : FsView := { entries := [([], .dir 0o755)], links := [] }
 
 structure Case where
   name : String
-  code : List UInt8
+  /-- machine code placed at `codeBase`, or ... -/
+  code : List UInt8 := []
+  /-- ... an executable, relative to the repository root -/
+  elf : Option String := none
+  fuel : Nat := 100000
   wi : WorldInput := {}
   /-- the observation the model must produce under every choice stream, if fixed by hand -/
   expect : Option Observation := none
+
+def Case.image (t : Case) : IO Image :=
+  match t.elf with
+  | some p => Image.loadElf p
+  | none => pure (_root_.image t.code)
+
+def Case.run (t : Case) : IO (List (Option Observation × String)) := do
+  return runAll (← t.image) t.wi t.fuel
 
 def cases : List Case := [
   { name := "files", code := EnvPrograms.files,
@@ -82,5 +94,23 @@ def cases : List Case := [
   { name := "unmapped", code := EnvPrograms.unmapped,
     expect := some { fs := emptyTree, out := [], err := [], fin := .wildAccess } },
   { name := "heap", code := EnvPrograms.heap,
-    expect := some { fs := emptyTree, out := [0, 0, 0, 0, 0, 0, 0, 0], err := [], fin := .exit 0 } }
+    expect := some { fs := emptyTree, out := [0, 0, 0, 0, 0, 0, 0, 0], err := [], fin := .exit 0 } },
+  -- C programs, statically linked with musl (Test/c)
+  { name := "c-hello", elf := some "Test/c/bin/hello.elf", fuel := 10000000,
+    wi := { argv := [str "hello"] },
+    expect := some { fs := emptyTree, out := str "hello from hello, argc 1\n", err := [], fin := .exit 3 } },
+  { name := "c-fp", elf := some "Test/c/bin/fp.elf", fuel := 10000000, wi := { argv := [str "fp"] } },
+  { name := "c-sort", elf := some "Test/c/bin/sort.elf", fuel := 10000000,
+    wi := { argv := [str "sort"], stdin := str "42 -7 1000000007 3 3 0 -123456789012 17\n" } },
+  { name := "c-files", elf := some "Test/c/bin/files.elf", fuel := 10000000,
+    wi := { argv := [str "files"] } },
+  { name := "c-edge", elf := some "Test/c/bin/edge.elf", fuel := 10000000, wi := { argv := [str "edge"] } },
+  -- calls the model excludes (Exclusions.lean)
+  { name := "c-excl-creatdir", elf := some "Test/c/bin/excl_creatdir.elf", fuel := 10000000,
+    wi := { argv := [str "excl_creatdir"] },
+    expect := some { fs := emptyTree, out := [], err := [], fin := .unsupported LinuxAbi.SYS_openat } },
+  { name := "c-excl-dot", elf := some "Test/c/bin/excl_dot.elf", fuel := 10000000,
+    wi := { argv := [str "excl_dot"] },
+    expect := some { fs := { entries := [([], .dir 0o755), (path "d", .dir 0o755)], links := [] },
+                     out := [], err := [], fin := .unsupported LinuxAbi.SYS_unlinkat } }
 ]

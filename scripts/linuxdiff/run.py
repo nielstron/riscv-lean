@@ -3,8 +3,8 @@
 Input (stdin): the cases JSON. Output (stdout): one result per case, in the format `envdiff check`
 reads. For each case: wrap the machine code in a static riscv64 ELF (one PT_LOAD, R+X, at the
 case's base address, entry at its start), build the initial tree in a fresh directory of a tmpfs,
-run the program there under qemu-riscv64 as uid/gid 1000 with umask 022 and the case's stdin on a
-pipe, then record the tree, stdout, stderr and the exit status. Paths, names and contents are hex.
+run the program there under qemu-riscv64 as uid/gid 1000 with umask 022, the case's argv, an
+empty environment and the case's stdin on a pipe, then record the tree, stdout, stderr and the exit status. Paths, names and contents are hex.
 """
 import json, os, platform, stat, struct, subprocess, sys
 
@@ -87,14 +87,20 @@ def drop():
 def run(case):
     prog = f'/progs/{case["name"]}'
     with open(prog, 'wb') as f:
-        f.write(elf(bytes.fromhex(case['code']), case['base']))
+        if 'elf' in case:
+            f.write(bytes.fromhex(case['elf']))
+        else:
+            f.write(elf(bytes.fromhex(case['code']), case['base']))
     os.chmod(prog, 0o755)
     root = os.path.join(SANDBOX, case['name'])
     os.mkdir(root)
     os.chown(root, UID, GID)
     build(root, case['tree'], case['links'])
-    p = subprocess.run([QEMU, prog], cwd=root, input=bytes.fromhex(case['stdin']),
-                       capture_output=True, preexec_fn=drop, timeout=120)
+    argv = [bytes.fromhex(a) for a in case['argv']]
+    # qemu -0 sets the guest's argv[0]; the environment is empty, as in the model
+    cmd = [QEMU] + (['-0', argv[0]] if argv else []) + [prog] + argv[1:]
+    p = subprocess.run(cmd, cwd=root, input=bytes.fromhex(case['stdin']), env={},
+                       capture_output=True, preexec_fn=drop, timeout=300)
     err, notes = p.stderr, []
     if p.returncode < 0:
         fin = {'signal': -p.returncode}

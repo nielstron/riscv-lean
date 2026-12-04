@@ -15,7 +15,7 @@ executes (`wild`). An access outside every region, or without the needed permiss
 with `wildAccess`: Linux would fault or not depending on an address-space layout that is not
 modeled, so the outcome is observed but not interpreted.
 
-Not yet here: the ELF loader (`Image` is a list of segments placed by hand).
+Programs come as `Image`s: from an ELF executable (`Elf.lean`) or placed by hand (tests).
 -/
 
 namespace RV64.User.Env
@@ -35,11 +35,12 @@ def csrCode (csr : BitVec 12) : Nat := 0x10000 + csr.toNat
 
 /-! ## The region guard -/
 
-/-- A memory access: address, size in bytes, and the permission it needs. -/
+/-- A memory access: address, size in bytes, the permission it needs, and whether it may write. -/
 structure Access where
   addr : Nat
   size : Nat
   perm : Region → Bool
+  write : Bool := false
 
 def ldSize : LdOp → Nat
   | .lb | .lbu => 1 | .lh | .lhu => 2 | .lw | .lwu => 4 | .ld => 8
@@ -54,13 +55,13 @@ def widthSize : Width → Nat
 conditional and an AMO need write permission whether or not they write, as hardware may fault on
 either. -/
 def dataAccesses (s : State) : Instr → List Access
-  | .load op _ rs1 imm => [⟨(s.getX rs1 + imm.signExtend 64).toNat, ldSize op, (·.r)⟩]
-  | .store op rs1 _ imm => [⟨(s.getX rs1 + imm.signExtend 64).toNat, stSize op, (·.w)⟩]
-  | .fload wd _ rs1 imm => [⟨(s.getX rs1 + imm.signExtend 64).toNat, widthSize wd, (·.r)⟩]
-  | .fstore wd rs1 _ imm => [⟨(s.getX rs1 + imm.signExtend 64).toNat, widthSize wd, (·.w)⟩]
-  | .lr wd _ rs1 => [⟨(s.getX rs1).toNat, widthSize wd, (·.r)⟩]
-  | .sc wd _ rs1 _ => [⟨(s.getX rs1).toNat, widthSize wd, (·.w)⟩]
-  | .amo _ wd _ rs1 _ => [⟨(s.getX rs1).toNat, widthSize wd, fun r => r.r && r.w⟩]
+  | .load op _ rs1 imm => [⟨(s.getX rs1 + imm.signExtend 64).toNat, ldSize op, (·.r), false⟩]
+  | .store op rs1 _ imm => [⟨(s.getX rs1 + imm.signExtend 64).toNat, stSize op, (·.w), true⟩]
+  | .fload wd _ rs1 imm => [⟨(s.getX rs1 + imm.signExtend 64).toNat, widthSize wd, (·.r), false⟩]
+  | .fstore wd rs1 _ imm => [⟨(s.getX rs1 + imm.signExtend 64).toNat, widthSize wd, (·.w), true⟩]
+  | .lr wd _ rs1 => [⟨(s.getX rs1).toNat, widthSize wd, (·.r), false⟩]
+  | .sc wd _ rs1 _ => [⟨(s.getX rs1).toNat, widthSize wd, (·.w), true⟩]
+  | .amo _ wd _ rs1 _ => [⟨(s.getX rs1).toNat, widthSize wd, fun r => r.r && r.w, true⟩]
   | _ => []
 
 /-- Why the next instruction would access memory outside the regions, if it would: its fetch (the
@@ -80,15 +81,31 @@ def wild (rs : List Region) (s : State) : Option String :=
 
 /-! ## Running -/
 
-def runIO : Nat → State → World → Choices → Nat → RunResult
-  | 0, _, _, _, _ => .timeout
-  | fuel + 1, s, w, c, pos =>
+/-- Record in `M` the bytes the instruction executed in `s` (giving `s'`) may have written: its
+write accesses. `exec` changes memory nowhere else, so `s'.mem` and `(record s s' M).read` agree
+everywhere. -/
+def record (s s' : State) (M : Mem) : Mem :=
+  match fetch s with
+  | none => M
+  | some (i, _) =>
+    (dataAccesses s i).foldl (fun M a =>
+      if a.write then
+        (List.range a.size).foldl (fun M k =>
+          M.write (a.addr + k) (s'.mem (BitVec.ofNat 64 (a.addr + k))).toNat.toUInt8) M
+      else M) M
+
+/-- Run with fuel; `M` is the memory (`s.mem = M.read`), `pos` the position in the choice stream. -/
+def runIO : Nat → State → World → Choices → Nat → Mem → RunResult
+  | 0, _, _, _, _, _ => .timeout
+  | fuel + 1, s, w, c, pos, M =>
     if let some why := wild w.regions s then .done w .wildAccess why else
     match step s with
-    | .ok s' => runIO fuel s' w c pos
+    | .ok s' =>
+      let M' := record s s' M
+      runIO fuel { s' with mem := M'.read } w c pos M'
     | .error .ecall =>
-      match ((doSyscall.run c).run).run ⟨s, w, pos⟩ with
-      | (.ok (), sys) => runIO fuel sys.m sys.w c sys.pos
+      match ((doSyscall.run c).run).run ⟨s, w, pos, M⟩ with
+      | (.ok (), sys) => runIO fuel sys.m sys.w c sys.pos sys.mem
       | (.error (f, why), sys) => .done sys.w f why
     | .error .ebreak => .done w (.signal .SIGTRAP) "ebreak"
     | .error .misalignedAtomic => .done w (.signal .SIGBUS) "misaligned atomic"
@@ -101,29 +118,70 @@ def runIO : Nat → State → World → Choices → Nat → RunResult
 
 /-! ## Programs and the initial state -/
 
-/-- A loadable program: segments `(address, bytes, region)`; the region gives the segment's extent
-(at least the bytes) and permissions. -/
+/-- A loadable program: segments `(address, bytes, region)`, where the region gives the segment's
+extent (at least the bytes; memory of the region beyond them is zero) and permissions; the entry
+point; and where the program headers are in memory (for the auxiliary vector; `phnum = 0` if they
+are not loaded). `Elf.lean` makes one from an executable. -/
 structure Image where
-  segments : List (Nat × ByteSeq × Region)
+  segments : List (Nat × ByteArray × Region)
   entry : Nat
-
-/-- top of the stack (exclusive) and its size (8 MiB, the default `RLIMIT_STACK`) -/
-def stackTop : Nat := 2 ^ 38
-def stackSize : Nat := 8 * 2 ^ 20
+  phdr : Nat := 0
+  phent : Nat := 0
+  phnum : Nat := 0
 
 def Image.mem (img : Image) : BitVec 64 → BitVec 8 := fun a =>
   let a := a.toNat
-  match img.segments.find? (fun (lo, bs, _) => lo ≤ a && a < lo + bs.length) with
-  | some (lo, bs, _) => ((bs[a - lo]?).getD 0).toBitVec
+  match img.segments.find? (fun (lo, bs, _) => lo ≤ a && a < lo + bs.size) with
+  | some (lo, bs, _) => (bs.get! (a - lo)).toBitVec
   | none => 0
 
 def Image.brkBase (img : Image) : Nat :=
   Sys.pageUp (img.segments.foldl (fun m (_, _, r) => Nat.max m r.hi) 0)
 
-/-- Entry state: `pc` at the entry point, `sp` 16-byte aligned below the top of the stack, where
-`argc = 0` and empty `argv`/`envp`/auxv (all zero) are found. -/
-def entryState (img : Image) (_wi : WorldInput) : State :=
-  (State.init (BitVec.ofNat 64 img.entry) img.mem).setX 2 (BitVec.ofNat 64 (stackTop - 64))
+/-- `AT_HWCAP`: the single-letter extensions of RV64GC (`asm/hwcap.h`) -/
+def hwcap : Nat :=
+  open LinuxAbi in
+  COMPAT_HWCAP_ISA_I ||| COMPAT_HWCAP_ISA_M ||| COMPAT_HWCAP_ISA_A ||| COMPAT_HWCAP_ISA_F |||
+    COMPAT_HWCAP_ISA_D ||| COMPAT_HWCAP_ISA_C
+
+/-- the number of choices the initial stack consumes (the `AT_RANDOM` bytes) -/
+def entryChoices : Nat := 16
+
+def le64 (v : Nat) : ByteSeq := (List.range 8).map fun i => (v / 2 ^ (8 * i) % 256).toUInt8
+
+open LinuxAbi in
+/-- The initial stack as Linux builds it (`fs/binfmt_elf.c`, `create_elf_tables`): from `sp`
+upwards `argc`, the `argv` pointers and a null pointer, an empty `envp` (a null pointer), and the
+auxiliary vector ending with `AT_NULL`; above that, the 16 `AT_RANDOM` bytes (choices
+`0..15`) and the argument strings. Returns `sp` and the bytes from `sp` to `stackTop`. Only the
+contents are fixed, not the exact addresses, which programs cannot rely on. -/
+def initialStack (img : Image) (wi : WorldInput) (c : Choices) : Nat × ByteSeq :=
+  let strs := wi.argv.map (· ++ [0])
+  let strBase := stackTop - 16 - (strs.foldl (· + ·.length) 0)
+  let argvPtrs := (strs.foldl (fun (acc, a) s => (acc ++ [a], a + s.length)) ([], strBase)).1
+  let rnd := (List.range entryChoices).map fun i => (c.next i % 256).toUInt8
+  let rndAddr := (strBase - 16) / 16 * 16
+  let phdrAux := if img.phnum = 0 then [] else
+    [(AT_PHDR, img.phdr), (AT_PHENT, img.phent), (AT_PHNUM, img.phnum)]
+  let auxv := phdrAux ++ [(AT_PAGESZ, pageSize), (AT_ENTRY, img.entry),
+    (AT_UID, wi.cfg.uid), (AT_EUID, wi.cfg.uid), (AT_GID, wi.cfg.gid), (AT_EGID, wi.cfg.gid),
+    (AT_SECURE, 0), (AT_RANDOM, rndAddr), (AT_HWCAP, hwcap), (AT_NULL, 0)]
+  let words := [wi.argv.length] ++ argvPtrs ++ [0] ++ [0] ++ auxv.flatMap fun (k, v) => [k, v]
+  let sp := (rndAddr - 8 * words.length) / 16 * 16
+  let vec := words.flatMap le64
+  let bytes := vec ++ List.replicate (rndAddr - sp - vec.length) 0 ++ rnd ++
+    List.replicate (strBase - rndAddr - 16) 0 ++ strs.flatten ++
+    List.replicate (stackTop - strBase - (strs.foldl (· + ·.length) 0)) 0
+  (sp, bytes)
+
+/-- Entry state: `pc` at the entry point, the image and the initial stack in memory, `sp` at
+`argc`. -/
+def entryState (img : Image) (wi : WorldInput) (c : Choices) : State :=
+  let (sp, stack) := initialStack img wi c
+  let stackArr := stack.toArray
+  let mem : BitVec 64 → BitVec 8 := fun a =>
+    if sp ≤ a.toNat && a.toNat < stackTop then (stackArr[a.toNat - sp]!).toBitVec else img.mem a
+  (State.init (BitVec.ofNat 64 img.entry) mem).setX 2 (BitVec.ofNat 64 sp)
 
 /-! ### The initial file system -/
 
@@ -218,7 +276,11 @@ def Observe : RunResult → Option Observation
 /-! ## The obligation -/
 
 def runImage (P : Image) (wi : WorldInput) (c : Choices) (n : Nat) : RunResult :=
-  runIO n (entryState P wi) (initWorld P wi) c 0
+  let s := entryState P wi c
+  let M : Mem := { base := s.mem,
+                   baseRanges := P.segments.map (fun (lo, bs, _) => (lo, lo + bs.size)) ++
+                     [((s.getX 2).toNat, stackTop)] }
+  runIO n s (initWorld P wi) c entryChoices M
 
 /-- `o` is a possible observation of `P` on input `wi`. -/
 def Outcome (P : Image) (wi : WorldInput) (o : Observation) : Prop :=

@@ -31,7 +31,9 @@ def dotdot : name := lstr ".."
 
 /-- `some reason` if the walk of `ns` from `cur` leaves the tree or hits an exclusion. -/
 def escapeWalk (s : dir_heap_state) (followLast : Bool) : Nat → dh_dir_ref → List name → Option String
-  | 0, _, _ => some "symbolic links nested too deeply"
+  -- more symbolic links than SibylFS follows: it stops at its limit with ELOOP, and every step it
+  -- takes before has been checked here
+  | 0, _, _ => none
   | _, _, [] => none
   | fuel + 1, cur, n :: rest =>
     if n = [] || n = dot then escapeWalk s followLast (fuel + 1) cur rest
@@ -52,7 +54,8 @@ def escapeWalk (s : dir_heap_state) (followLast : Bool) : Nat → dh_dir_ref →
         else none
 
 /-- SibylFS's limit on symbolic links followed during one resolution is 40 (`SC_SYMLOOP_MAX`);
-the walk allows more, so it never stops before the model does. -/
+the walk allows more, so it never stops before the model does, and a resolution that SibylFS ends
+with `ELOOP` is checked over every step SibylFS takes. -/
 def escapeFuel : Nat := 64
 
 /-- `some reason` if `path`, issued by process 1 for `cmd`, leaves the program's tree. -/

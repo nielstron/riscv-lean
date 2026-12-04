@@ -8,9 +8,13 @@ Differential test of the environment model against Linux.
 * `scripts/linuxdiff/run.py` runs each of them on Linux and records the observation;
 * `envdiff check FILE` checks that every Linux observation is one the model allows.
 
-The model's set of observations is sampled with the choice streams of `EnvCases`, so a Linux
-observation the model allows but no stream produced is reported as a difference (a false alarm,
-never a missed one). A case whose
+Membership of the Linux observation in the model's set is decided in two steps: first the choice
+streams of `EnvCases`; then, if none of them produces it, a depth-first search over the model's
+menu choices (the SibylFS outcome picked at each call, recorded in `World.picks`), cut off as soon
+as the output produced before a choice is not a prefix of Linux's output. Value choices (`stat`
+fields, the pid, read sizes) are left at 0 in the search, so a program whose output depends on
+them can be reported as differing although the model allows it: a false alarm, never a missed
+difference. The search is also bounded (`searchBudget` runs). A case whose
 model outcome is `unsupported` or `wildAccess` constrains nothing and is reported as not compared.
 
 Usage: `lake exe envdiff cases > cases.json`, `lake exe envdiff check linux.json`
@@ -45,11 +49,15 @@ def entryJson : Path × Entry → Json
   | (p, .dir perm) => Json.mkObj [("path", pathJson p), ("kind", "dir"), ("perm", perm)]
   | (p, .symlink t) => Json.mkObj [("path", pathJson p), ("kind", "symlink"), ("target", toHex t)]
 
-def caseJson (t : Case) : Json :=
-  Json.mkObj [("name", t.name), ("code", toHex t.code), ("base", codeBase),
+def caseJson (t : Case) : IO Json := do
+  let prog : List (String × Json) ← match t.elf with
+    | some p => pure [("elf", toHex (← IO.FS.readBinFile p).toList)]
+    | none => pure [("code", toHex t.code), ("base", codeBase)]
+  pure <| Json.mkObj ([("name", (t.name : Json))] ++ prog ++ [
+    ("argv", Json.arr (t.wi.argv.map (Json.str ∘ toHex)).toArray),
     ("stdin", toHex t.wi.stdin),
     ("tree", Json.arr (t.wi.initTree.entries.map entryJson).toArray),
-    ("links", Json.arr (t.wi.initTree.links.map fun g => Json.arr (g.map pathJson).toArray).toArray)]
+    ("links", Json.arr (t.wi.initTree.links.map fun g => Json.arr (g.map pathJson).toArray).toArray)])
 
 def getHex (j : Json) (k : String) : Except String ByteSeq := do fromHex (← j.getObjValAs? String k)
 
@@ -93,8 +101,8 @@ def parseObservation (j : Json) : Except String Observation := do
 def showPath (p : Path) : String := "/" ++ "/".intercalate (p.map fun n => String.fromUTF8! ⟨n.toArray⟩)
 
 def showEntry : Path × Entry → String
-  | (p, .file bs perm) => s!"{showPath p} file {String.mk (Nat.toDigits 8 perm)} {repr (String.fromUTF8! ⟨bs.toArray⟩)}"
-  | (p, .dir perm) => s!"{showPath p} dir {String.mk (Nat.toDigits 8 perm)}"
+  | (p, .file bs perm) => s!"{showPath p} file {String.ofList (Nat.toDigits 8 perm)} {repr (String.fromUTF8! ⟨bs.toArray⟩)}"
+  | (p, .dir perm) => s!"{showPath p} dir {String.ofList (Nat.toDigits 8 perm)}"
   | (p, .symlink t) => s!"{showPath p} -> {String.fromUTF8! ⟨t.toArray⟩}"
 
 /-- the output as 8-byte little-endian words, signed: the traced system-call results -/
@@ -102,6 +110,27 @@ def words (bs : ByteSeq) : List Int :=
   (List.range (bs.length / 8)).map fun i =>
     let v := (List.range 8).foldl (fun acc k => acc + (bs[8 * i + k]!).toNat * 2 ^ (8 * k)) 0
     if v ≥ 2 ^ 63 then (v : Int) - 2 ^ 64 else v
+
+/-- `bs` as lines, if it is text -/
+def textLines (bs : ByteSeq) : Option (List String) :=
+  if bs.all fun b => b == 10 || b == 9 || (32 ≤ b && b < 127) then
+    some ((String.fromUTF8! ⟨bs.toArray⟩).splitOn "\n")
+  else none
+
+/-- the differing lines of two texts, by line number -/
+def lineDiff (what : String) (m l : List String) : List String :=
+  (List.range (Nat.max m.length l.length)).filterMap fun i =>
+    let a := m[i]?.getD "<none>"
+    let b := l[i]?.getD "<none>"
+    if a == b then none else some s!"  {what} line {i + 1}:\n    model {a}\n    linux {b}"
+
+def streamDiff (what : String) (m l : ByteSeq) : List String :=
+  if m == l then [] else
+  match textLines m, textLines l with
+  | some ms, some ls => lineDiff what ms ls
+  | _, _ => [s!"  {what}: model {toHex m}", s!"  {pre what} linux {toHex l}",
+             s!"  traced words: model {words m}", s!"                linux {words l}"]
+where pre (w : String) := String.ofList (List.replicate w.length ' ')
 
 def diff (model linux : Observation) : List String := Id.run do
   let mut d := []
@@ -111,13 +140,39 @@ def diff (model linux : Observation) : List String := Id.run do
     unless model.fs.entries.contains e do d := d ++ [s!"  linux only: {showEntry e}"]
   if model.fs.links != linux.fs.links then
     d := d ++ [s!"  links: model {model.fs.links.map (·.map showPath)}, linux {linux.fs.links.map (·.map showPath)}"]
-  if model.out != linux.out then
-    d := d ++ [s!"  out: model {toHex model.out}", s!"       linux {toHex linux.out}"]
-  if model.err != linux.err then
-    d := d ++ [s!"  err: model {toHex model.err}", s!"       linux {toHex linux.err}"]
+  d := d ++ streamDiff "out" model.out linux.out ++ streamDiff "err" model.err linux.err
   if model.fin != linux.fin then
     d := d ++ [s!"  fin: model {repr model.fin}, linux {repr linux.fin}"]
   return d
+
+/-! ## Searching the menu choices -/
+
+def searchBudget : Nat := 20000
+
+/-- choices `v` at the positions of `assign`, 0 elsewhere -/
+def choicesOf (assign : List (Nat × Nat)) : Choices := ⟨fun p => (assign.lookup p).getD 0⟩
+
+def isPrefix (a b : ByteSeq) : Bool := a.length ≤ b.length && b.take a.length == a
+
+/-- Is there an assignment of menu choices, extending `assign`, under which `img` produces
+`linux`? Each node costs one run; `budget` counts the runs left. -/
+partial def search (img : Image) (wi : WorldInput) (fuel : Nat) (linux : Observation)
+    (budget : IO.Ref Nat) (assign : List (Nat × Nat)) : IO Bool := do
+  if (← budget.get) = 0 then return false
+  budget.modify (· - 1)
+  match runImage img wi (choicesOf assign) fuel with
+  | .timeout => return false
+  | r@(.done w _ _) =>
+    if Observe r == some linux then return true
+    match w.picks.reverse[assign.length]? with
+    | none => return false
+    | some (pos, len, outLen, errLen) =>
+      -- what was printed before this choice is fixed by the earlier ones
+      unless isPrefix (w.out.take outLen) linux.out && isPrefix (w.err.take errLen) linux.err do
+        return false
+      for v in List.range len do
+        if ← search img wi fuel linux budget (assign ++ [(pos, v)]) then return true
+      return false
 
 /-! ## Main -/
 
@@ -130,7 +185,7 @@ def check (file : String) : IO UInt32 := do
     let some r := results.find? (fun r => match r.getObjValAs? String "name" with | .ok n => n == t.name | _ => false)
       | IO.println s!"{t.name}: no Linux result"; failed := failed + 1; continue
     let linux ← IO.ofExcept (parseObservation r)
-    let model := (runAll t.code t.wi).map (·.1)
+    let model := (← t.run).map (·.1)
     let allowed := model.filterMap id |>.eraseDups
     if model.any (·.isNone) then
       IO.println s!"{t.name}: FAILED (model timeout)"; failed := failed + 1; continue
@@ -140,23 +195,29 @@ def check (file : String) : IO UInt32 := do
       continue
     | none => pure ()
     compared := compared + 1
+    let budget ← IO.mkRef searchBudget
     if allowed.contains linux then
-      IO.println s!"{t.name}: ok ({allowed.length} model observation(s), {(words linux.out).length} traced results)"
+      IO.println s!"{t.name}: ok (produced by a choice stream)"
+    else if ← search (← t.image) t.wi t.fuel linux budget [] then
+      IO.println s!"{t.name}: ok (found by search, {searchBudget - (← budget.get)} runs)"
     else
       failed := failed + 1
-      IO.println s!"{t.name}: DIFFERS"
-      if let some m := allowed.head? then
+      IO.println s!"{t.name}: DIFFERS{if (← budget.get) = 0 then " (search budget exhausted)" else ""}"
+      -- the closest model observation
+      let best := allowed.foldl (fun (b : Option (Observation × Nat)) m =>
+        let n := (diff m linux).length
+        match b with
+        | some (_, k) => if n < k then some (m, n) else b
+        | none => some (m, n)) none
+      if let some (m, _) := best then
         for l in diff m linux do IO.println l
-        if !(words m.out).isEmpty || !(words linux.out).isEmpty then
-          IO.println s!"  traced words: model {words m.out}"
-          IO.println s!"                linux {words linux.out}"
   IO.println s!"{compared} compared, {failed} failed"
   return if failed = 0 then 0 else 1
 
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["cases"] =>
-    IO.println (Json.arr (cases.map caseJson).toArray).pretty
+    IO.println (Json.arr (← cases.toArray.mapM caseJson)).pretty
     return 0
   | ["check", file] => check file
   | _ =>

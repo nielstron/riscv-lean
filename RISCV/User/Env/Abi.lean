@@ -1,5 +1,6 @@
 import RISCV.User.Env.Basic
 import RISCV.User.Env.LinuxAbi
+import Std.Data.HashMap
 
 /-!
 # The Linux RISC-V system-call ABI
@@ -29,11 +30,40 @@ namespace RV64.User.Env
 open Sibyl
 open LinuxAbi (PATH_MAX)
 
-/-- State of a system call in progress: machine state, world, position in the choice stream. -/
+/-- Guest memory: the initial contents `base` (nonzero only within `baseRanges`), under the bytes
+written since (`ov`). The machine state's memory is always `Mem.read` of it: writes are recorded
+here instead of being stacked as closures on the state's memory function, so that reading stays
+fast however long the program runs. -/
+structure Mem where
+  base : BitVec 64 → BitVec 8
+  baseRanges : List (Nat × Nat)
+  ov : Std.HashMap Nat UInt8 := {}
+
+namespace Mem
+
+def read (M : Mem) (a : BitVec 64) : BitVec 8 :=
+  match M.ov.get? a.toNat with
+  | some b => b.toBitVec
+  | none => M.base a
+
+def write (M : Mem) (a : Nat) (b : UInt8) : Mem := { M with ov := M.ov.insert (a % 2 ^ 64) b }
+
+/-- `[lo, hi)` reads as zero (memory that is newly mapped). -/
+def zero (M : Mem) (lo hi : Nat) : Mem :=
+  let ov := M.ov.filter fun a _ => !(lo ≤ a && a < hi)
+  M.baseRanges.foldl (fun (M : Mem) (l, h) =>
+    (List.range (Nat.min h hi - Nat.max l lo)).foldl (fun M i => M.write (Nat.max l lo + i) 0) M)
+    { M with ov }
+
+end Mem
+
+/-- State of a system call in progress: machine state, world, position in the choice stream, and
+the memory (`m.mem = mem.read`). -/
 structure Sys where
   m : State
   w : World
   pos : Nat
+  mem : Mem
 
 /-- A run that ends inside a system call carries its `Finish` and a reason (for debugging only;
 the reason is not observed). -/
@@ -56,7 +86,10 @@ def pick (l : List α) (nr : Nat) (what : String) : SysM α := do
   match l with
   | [] => unsupported nr s!"{what}: empty menu"
   | x :: xs =>
+    let pos := (← get).pos
     let i ← choice
+    if xs ≠ [] then
+      modify fun s => { s with w := { s.w with picks := (pos, xs.length + 1, s.w.out.length, s.w.err.length) :: s.w.picks } }
     return ((x :: xs)[i % (xs.length + 1)]?).getD x
 
 def world : SysM World := return (← get).w
@@ -67,9 +100,28 @@ def modifyWorld (f : World → World) : SysM Unit := modify fun s => { s with w 
 
 def arg (i : Nat) : SysM (BitVec 64) := return (← get).m.getX (BitVec.ofNat 5 (10 + i))
 
-/-- Every byte of `[a, a + n)` lies in a region allowing the access. -/
+/-- Every byte of `[a, a + n)` lies in a region allowing the access (the bytes may span adjacent
+regions). -/
 def inRegions (rs : List Region) (perm : Region → Bool) (a n : Nat) : Bool :=
-  n = 0 || (a + n ≤ 2 ^ 64 && rs.any fun r => perm r && r.lo ≤ a && a + n ≤ r.hi)
+  n = 0 || (a + n ≤ 2 ^ 64 && go (rs.length + 1) a)
+where
+  /-- `[p, a + n)` is covered; each region is used at most once -/
+  go : Nat → Nat → Bool
+    | 0, _ => false
+    | fuel + 1, p =>
+      p ≥ a + n ||
+        match rs.find? (fun r => perm r && r.lo ≤ p && p < r.hi) with
+        | some r => go fuel r.hi
+        | none => false
+
+/-- `rs` without `[lo, hi)`: regions are cut where they overlap it. -/
+def carve (rs : List Region) (lo hi : Nat) : List Region :=
+  rs.flatMap fun r =>
+    if r.hi ≤ lo || hi ≤ r.lo then [r]
+    else (if r.lo < lo then [{ r with hi := lo }] else []) ++
+         (if hi < r.hi then [{ r with lo := hi }] else [])
+
+def overlaps (rs : List Region) (lo hi : Nat) : Bool := rs.any fun r => r.lo < hi && lo < r.hi
 
 def checkAccess (perm : Region → Bool) (a n : Nat) : SysM Unit := do
   unless inRegions (← world).regions perm a n do
@@ -77,13 +129,14 @@ def checkAccess (perm : Region → Bool) (a n : Nat) : SysM Unit := do
 
 def readBytes (a n : Nat) : SysM ByteSeq := do
   checkAccess (·.r) a n
-  let m := (← get).m
-  return (List.range n).map fun i => (m.read8 (BitVec.ofNat 64 (a + i))).toNat.toUInt8
+  let M := (← get).mem
+  return (List.range n).map fun i => (M.read (BitVec.ofNat 64 (a + i))).toNat.toUInt8
+
+def setMem (M : Mem) : SysM Unit := modify fun s => { s with mem := M, m := { s.m with mem := M.read } }
 
 def writeBytes (a : Nat) (bs : ByteSeq) : SysM Unit := do
   checkAccess (·.w) a bs.length
-  modify fun s =>
-    { s with m := (bs.zipIdx).foldl (fun m (b, i) => m.write8 (BitVec.ofNat 64 (a + i)) b.toBitVec) s.m }
+  setMem ((bs.zipIdx).foldl (fun M (b, i) => M.write (a + i) b) (← get).mem)
 
 def readU64 (a : Nat) : SysM Nat := do
   let bs ← readBytes a 8
@@ -222,10 +275,9 @@ namespace SysM
 /-- Run `cmd` on the model, picking one allowed outcome with the choice stream. A special outcome
 ends the run as unsupported. The world's file-system state is updated. -/
 def sibyl (nr : Nat) (cmd : ty_os_command) : SysM (error_or_value ret_value) := do
-  let w ← world
-  match ← pick (sibylOutcomes w.os cmd) nr "SibylFS" with
+  match ← pick (sibylOutcomes (← world).os cmd) nr "SibylFS" with
   | none => unsupported nr "SibylFS special outcome"
-  | some (ev, os) => setWorld { w with os }; return ev
+  | some (ev, os) => modifyWorld fun w => { w with os }; return ev
 
 /-- Return an error as `-errno`. -/
 def retErr (nr : Nat) (e : error) : SysM Unit := do

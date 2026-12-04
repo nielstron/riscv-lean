@@ -57,6 +57,13 @@ structure Region where
   x : Bool
   deriving DecidableEq, Repr
 
+/-- top of the stack (exclusive) and its size (8 MiB, the default `RLIMIT_STACK`) -/
+def stackTop : Nat := 2 ^ 38
+def stackSize : Nat := 8 * 2 ^ 20
+
+/-- the page size of Linux on RISC-V (`AT_PAGESZ`) -/
+def pageSize : Nat := 4096
+
 /-- Constants of the run that the harness fixes (identical for the programs being compared). -/
 structure Config where
   /-- the uid/gid `stat` reports for files owned by the process (the model runs as uid/gid 1). -/
@@ -79,6 +86,11 @@ structure World where
   brkCur : Nat
   mmapNext : Nat
   regions : List Region
+  /-- the process id, once chosen (`getpid`, `set_tid_address`) -/
+  pid : Option Nat := none
+  /-- diagnostic, never observed: each menu choice made so far, as (position in the choice stream,
+  menu size, length of `out`, length of `err`), latest first. Used to search the choices. -/
+  picks : List (Nat × Nat × Nat × Nat) := []
   cfg : Config := {}
 
 /-! ## Observing the file system -/

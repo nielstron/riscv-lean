@@ -16,6 +16,9 @@
 #include <linux/uio.h>
 #include <linux/limits.h>
 #include <asm/signal.h>
+#include <linux/elf.h>
+#include <linux/auxvec.h>
+#include <asm/hwcap.h>
 
 /* include/linux/dirent.h and include/linux/fs_types.h are kernel-internal (not UAPI); they are
    included from the pinned kernel source with the kernel's type names. */
@@ -40,7 +43,9 @@ void probe(void) {
   SYM(SYS_newfstatat, __NR_newfstatat); SYM(SYS_fstat, __NR_fstat); SYM(SYS_truncate, __NR_truncate);
   SYM(SYS_chdir, __NR_chdir); SYM(SYS_fchmodat, __NR_fchmodat); SYM(SYS_umask, __NR_umask);
   SYM(SYS_ioctl, __NR_ioctl); SYM(SYS_brk, __NR_brk); SYM(SYS_mmap, __NR_mmap);
-  SYM(SYS_munmap, __NR_munmap); SYM(SYS_exit, __NR_exit); SYM(SYS_exit_group, __NR_exit_group);
+  SYM(SYS_munmap, __NR_munmap); SYM(SYS_set_tid_address, __NR_set_tid_address);
+  SYM(SYS_fcntl, __NR_fcntl);
+  SYM(SYS_getpid, __NR_getpid); SYM(SYS_gettid, __NR_gettid); SYM(SYS_exit, __NR_exit); SYM(SYS_exit_group, __NR_exit_group);
 #ifdef __NR_renameat
   SYM(SYS_renameat, __NR_renameat);
 #endif
@@ -58,6 +63,8 @@ void probe(void) {
   SYM(AT_FDCWD, AT_FDCWD); SYM(AT_SYMLINK_NOFOLLOW, AT_SYMLINK_NOFOLLOW);
   SYM(AT_REMOVEDIR, AT_REMOVEDIR); SYM(AT_SYMLINK_FOLLOW, AT_SYMLINK_FOLLOW);
   SYM(AT_EMPTY_PATH, AT_EMPTY_PATH);
+  SYM(F_DUPFD, F_DUPFD); SYM(F_GETFD, F_GETFD); SYM(F_SETFD, F_SETFD); SYM(F_GETFL, F_GETFL);
+  SYM(F_SETFL, F_SETFL); SYM(FD_CLOEXEC, FD_CLOEXEC); SYM(O_NDELAY, O_NDELAY);
   SYM(SEEK_SET, SEEK_SET); SYM(SEEK_CUR, SEEK_CUR); SYM(SEEK_END, SEEK_END);
   SYM(SEEK_DATA, SEEK_DATA); SYM(SEEK_HOLE, SEEK_HOLE);
 
@@ -103,6 +110,28 @@ void probe(void) {
   OFF(stat, st_gid); OFF(stat, st_rdev); OFF(stat, st_size); OFF(stat, st_blksize);
   OFF(stat, st_blocks); OFF(stat, st_atime); OFF(stat, st_atime_nsec); OFF(stat, st_mtime);
   OFF(stat, st_mtime_nsec); OFF(stat, st_ctime); OFF(stat, st_ctime_nsec);
+
+  /* ELF executables (linux/elf.h, linux/elf-em.h) and the initial stack (linux/auxvec.h) */
+  SYM(ELFCLASS64, ELFCLASS64); SYM(ELFDATA2LSB, ELFDATA2LSB); SYM(EV_CURRENT, EV_CURRENT);
+  SYM(EI_CLASS, EI_CLASS); SYM(EI_DATA, EI_DATA); SYM(EI_VERSION, EI_VERSION);
+  SYM(ET_EXEC, ET_EXEC); SYM(ET_DYN, ET_DYN); SYM(EM_RISCV, EM_RISCV);
+  SYM(PT_LOAD, PT_LOAD); SYM(PT_INTERP, PT_INTERP); SYM(PT_TLS, PT_TLS); SYM(PT_PHDR, PT_PHDR);
+  SYM(PT_GNU_STACK, PT_GNU_STACK);
+  SYM(PF_R, PF_R); SYM(PF_W, PF_W); SYM(PF_X, PF_X);
+  SYM(elf64_hdr_size, sizeof(struct elf64_hdr));
+  OFF(elf64_hdr, e_ident); OFF(elf64_hdr, e_type); OFF(elf64_hdr, e_machine);
+  OFF(elf64_hdr, e_version); OFF(elf64_hdr, e_entry); OFF(elf64_hdr, e_phoff);
+  OFF(elf64_hdr, e_phentsize); OFF(elf64_hdr, e_phnum);
+  SYM(elf64_phdr_size, sizeof(struct elf64_phdr));
+  OFF(elf64_phdr, p_type); OFF(elf64_phdr, p_flags); OFF(elf64_phdr, p_offset);
+  OFF(elf64_phdr, p_vaddr); OFF(elf64_phdr, p_filesz); OFF(elf64_phdr, p_memsz);
+  SYM(AT_NULL, AT_NULL); SYM(AT_PHDR, AT_PHDR); SYM(AT_PHENT, AT_PHENT); SYM(AT_PHNUM, AT_PHNUM);
+  SYM(AT_PAGESZ, AT_PAGESZ); SYM(AT_ENTRY, AT_ENTRY); SYM(AT_UID, AT_UID); SYM(AT_EUID, AT_EUID);
+  SYM(AT_GID, AT_GID); SYM(AT_EGID, AT_EGID); SYM(AT_HWCAP, AT_HWCAP); SYM(AT_CLKTCK, AT_CLKTCK);
+  SYM(AT_SECURE, AT_SECURE); SYM(AT_RANDOM, AT_RANDOM);
+  SYM(COMPAT_HWCAP_ISA_I, COMPAT_HWCAP_ISA_I); SYM(COMPAT_HWCAP_ISA_M, COMPAT_HWCAP_ISA_M);
+  SYM(COMPAT_HWCAP_ISA_A, COMPAT_HWCAP_ISA_A); SYM(COMPAT_HWCAP_ISA_F, COMPAT_HWCAP_ISA_F);
+  SYM(COMPAT_HWCAP_ISA_D, COMPAT_HWCAP_ISA_D); SYM(COMPAT_HWCAP_ISA_C, COMPAT_HWCAP_ISA_C);
 
   /* struct linux_dirent64; records are aligned to sizeof(u64) (fs/readdir.c, filldir64) */
   OFF(linux_dirent64, d_ino); OFF(linux_dirent64, d_off); OFF(linux_dirent64, d_reclen);
