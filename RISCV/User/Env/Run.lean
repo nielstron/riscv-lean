@@ -9,9 +9,13 @@ finished run onto what an observer can see (`Observation`), and `Obligation B B'
 is a correct replacement for `B`: on every input where `B` always terminates, `B'` always
 terminates too, and everything `B'` can be seen to do, `B` can be seen to do.
 
-Not yet here: the region guard on ordinary loads, stores and instruction fetch (today only
-system-call buffers are checked against the regions), and the ELF loader (`Image` is a list of
-segments placed by hand).
+Memory is checked against the mapped regions (`World.regions`) everywhere: system-call buffers in
+the ABI layer, and instruction fetch and every load, store and atomic here, before the instruction
+executes (`wild`). An access outside every region, or without the needed permission, ends the run
+with `wildAccess`: Linux would fault or not depending on an address-space layout that is not
+modeled, so the outcome is observed but not interpreted.
+
+Not yet here: the ELF loader (`Image` is a list of segments placed by hand).
 -/
 
 namespace RV64.User.Env
@@ -29,9 +33,57 @@ def externalCsr (csr : BitVec 12) : Bool := csr.toNat ∈ [0xC00, 0xC01, 0xC02]
 /-- `unsupported` code for reading CSR `csr` (system-call numbers stay below `0x10000`). -/
 def csrCode (csr : BitVec 12) : Nat := 0x10000 + csr.toNat
 
+/-! ## The region guard -/
+
+/-- A memory access: address, size in bytes, and the permission it needs. -/
+structure Access where
+  addr : Nat
+  size : Nat
+  perm : Region → Bool
+
+def ldSize : LdOp → Nat
+  | .lb | .lbu => 1 | .lh | .lhu => 2 | .lw | .lwu => 4 | .ld => 8
+
+def stSize : StOp → Nat
+  | .sb => 1 | .sh => 2 | .sw => 4 | .sd => 8
+
+def widthSize : Width → Nat
+  | .w => 4 | .d => 8
+
+/-- The data accesses `i` makes in state `s` (the address computations of `exec`). A store
+conditional and an AMO need write permission whether or not they write, as hardware may fault on
+either. -/
+def dataAccesses (s : State) : Instr → List Access
+  | .load op _ rs1 imm => [⟨(s.getX rs1 + imm.signExtend 64).toNat, ldSize op, (·.r)⟩]
+  | .store op rs1 _ imm => [⟨(s.getX rs1 + imm.signExtend 64).toNat, stSize op, (·.w)⟩]
+  | .fload wd _ rs1 imm => [⟨(s.getX rs1 + imm.signExtend 64).toNat, widthSize wd, (·.r)⟩]
+  | .fstore wd rs1 _ imm => [⟨(s.getX rs1 + imm.signExtend 64).toNat, widthSize wd, (·.w)⟩]
+  | .lr wd _ rs1 => [⟨(s.getX rs1).toNat, widthSize wd, (·.r)⟩]
+  | .sc wd _ rs1 _ => [⟨(s.getX rs1).toNat, widthSize wd, (·.w)⟩]
+  | .amo _ wd _ rs1 _ => [⟨(s.getX rs1).toNat, widthSize wd, fun r => r.r && r.w⟩]
+  | _ => []
+
+/-- Why the next instruction would access memory outside the regions, if it would: its fetch (the
+first parcel, then the whole instruction) and its data accesses. -/
+def wild (rs : List Region) (s : State) : Option String :=
+  let pc := s.pc.toNat
+  if !SysM.inRegions rs (·.x) pc 2 then some s!"fetch at {pc} not executable"
+  else
+    let len := if (s.read16 s.pc).extractLsb' 0 2 = 3#2 then 4 else 2
+    if !SysM.inRegions rs (·.x) pc len then some s!"fetch at {pc} not executable"
+    else match fetch s with
+      | none => none  -- illegal instruction: no data access
+      | some (i, _) =>
+        (dataAccesses s i).findSome? fun a =>
+          if SysM.inRegions rs a.perm a.addr a.size then none
+          else some s!"access [{a.addr}, {a.addr + a.size}) at pc {pc} not mapped with the needed permission"
+
+/-! ## Running -/
+
 def runIO : Nat → State → World → Choices → Nat → RunResult
   | 0, _, _, _, _ => .timeout
   | fuel + 1, s, w, c, pos =>
+    if let some why := wild w.regions s then .done w .wildAccess why else
     match step s with
     | .ok s' => runIO fuel s' w c pos
     | .error .ecall =>

@@ -71,5 +71,16 @@ def cases : List Case := [
   { name := "errnos", code := EnvPrograms.errnos },
   { name := "fileio", code := EnvPrograms.fileio },
   { name := "dirs", code := EnvPrograms.dirs },
-  { name := "perm", code := EnvPrograms.perm }
+  { name := "perm", code := EnvPrograms.perm },
+  -- the region guard on instruction fetch, loads and stores
+  { name := "wildload", code := EnvPrograms.wildload,
+    expect := some { fs := emptyTree, out := [], err := [], fin := .wildAccess } },
+  { name := "wildexec", code := EnvPrograms.wildexec,
+    expect := some { fs := emptyTree, out := [], err := [], fin := .wildAccess } },
+  { name := "wildcode", code := EnvPrograms.wildcode,
+    expect := some { fs := emptyTree, out := [], err := [], fin := .wildAccess } },
+  { name := "unmapped", code := EnvPrograms.unmapped,
+    expect := some { fs := emptyTree, out := [], err := [], fin := .wildAccess } },
+  { name := "heap", code := EnvPrograms.heap,
+    expect := some { fs := emptyTree, out := [0, 0, 0, 0, 0, 0, 0, 0], err := [], fin := .exit 0 } }
 ]
