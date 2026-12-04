@@ -1,5 +1,5 @@
 import RISCV.User.Env.Sym
-import RISCV.User.Env.Lemmas
+import RISCV.User.Env.Choice
 
 /-!
 # A proved replacement
@@ -164,12 +164,8 @@ theorem B'_run (wi : WorldInput) (hv : wi.Valid) (c : Choices) :
 
 /-- `B'` may replace `B`. -/
 theorem obligation : Obligation (image codeB) (image codeB') := by
-  intro wi hv _
-  refine ⟨fun c => ⟨40, _, by rw [B'_run wi hv c]; rfl⟩, ?_⟩
-  rintro o ⟨c, n, h⟩
-  have e := observe_unique h (show Observe (runImage (image codeB') wi c 40) = some _ by
-    rw [B'_run wi hv c]; rfl)
-  subst e
-  exact ⟨c, 30, by rw [B_run wi hv c]; rfl⟩
+  refine obligation_of_fixed fun wi hv _ => ⟨_, ⟨⟨fun _ => 0⟩, 30, by rw [B_run wi hv]; rfl⟩, ?_⟩⟩
+  intro c
+  exact ⟨40, by rw [B'_run wi hv c]; rfl⟩
 
 end RV64.User.Env.Example
