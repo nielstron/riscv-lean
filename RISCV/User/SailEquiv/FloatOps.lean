@@ -1,5 +1,6 @@
 import LeanRV64D.InstsEnd
 import RISCV.User.Exec
+import RISCV.User.SailEquiv.Spec
 import RISCV.User.SailEquiv.FloatPure
 
 /-!
@@ -27,46 +28,7 @@ private theorem bind_congr_right {α β} (m : SailM α) {f g : α → SailM β}
     (h : ∀ x, f x = g x) : (m >>= f) = (m >>= g) := by
   exact congrArg (m >>= ·) (funext h)
 
-/-! ## Hypothesis linking Sail's FP axioms to `SoftFloat.Sail` -/
-
-/-- Assumption that Sail's axiomatized RV64FD floating-point primitives match `SoftFloat.Sail`. -/
-structure FPAxiomsEq : Prop where
-  f32Add    : _root_.riscv_f32Add    = SoftFloat.Sail.riscv_f32Add
-  f32Sub    : _root_.riscv_f32Sub    = SoftFloat.Sail.riscv_f32Sub
-  f32Mul    : _root_.riscv_f32Mul    = SoftFloat.Sail.riscv_f32Mul
-  f32Div    : _root_.riscv_f32Div    = SoftFloat.Sail.riscv_f32Div
-  f64Add    : _root_.riscv_f64Add    = SoftFloat.Sail.riscv_f64Add
-  f64Sub    : _root_.riscv_f64Sub    = SoftFloat.Sail.riscv_f64Sub
-  f64Mul    : _root_.riscv_f64Mul    = SoftFloat.Sail.riscv_f64Mul
-  f64Div    : _root_.riscv_f64Div    = SoftFloat.Sail.riscv_f64Div
-  f32MulAdd : _root_.riscv_f32MulAdd = SoftFloat.Sail.riscv_f32MulAdd
-  f64MulAdd : _root_.riscv_f64MulAdd = SoftFloat.Sail.riscv_f64MulAdd
-  f32Sqrt   : _root_.riscv_f32Sqrt   = SoftFloat.Sail.riscv_f32Sqrt
-  f64Sqrt   : _root_.riscv_f64Sqrt   = SoftFloat.Sail.riscv_f64Sqrt
-  f32Eq     : _root_.riscv_f32Eq     = SoftFloat.Sail.riscv_f32Eq
-  f32Lt     : _root_.riscv_f32Lt     = SoftFloat.Sail.riscv_f32Lt
-  f32Le     : _root_.riscv_f32Le     = SoftFloat.Sail.riscv_f32Le
-  f64Eq     : _root_.riscv_f64Eq     = SoftFloat.Sail.riscv_f64Eq
-  f64Lt     : _root_.riscv_f64Lt     = SoftFloat.Sail.riscv_f64Lt
-  f64Le     : _root_.riscv_f64Le     = SoftFloat.Sail.riscv_f64Le
-  f64ToF32  : _root_.riscv_f64ToF32  = SoftFloat.Sail.riscv_f64ToF32
-  f32ToF64  : _root_.riscv_f32ToF64  = SoftFloat.Sail.riscv_f32ToF64
-  f32ToI32  : _root_.riscv_f32ToI32  = SoftFloat.Sail.riscv_f32ToI32
-  f32ToUi32 : _root_.riscv_f32ToUi32 = SoftFloat.Sail.riscv_f32ToUi32
-  f32ToI64  : _root_.riscv_f32ToI64  = SoftFloat.Sail.riscv_f32ToI64
-  f32ToUi64 : _root_.riscv_f32ToUi64 = SoftFloat.Sail.riscv_f32ToUi64
-  f64ToI32  : _root_.riscv_f64ToI32  = SoftFloat.Sail.riscv_f64ToI32
-  f64ToUi32 : _root_.riscv_f64ToUi32 = SoftFloat.Sail.riscv_f64ToUi32
-  f64ToI64  : _root_.riscv_f64ToI64  = SoftFloat.Sail.riscv_f64ToI64
-  f64ToUi64 : _root_.riscv_f64ToUi64 = SoftFloat.Sail.riscv_f64ToUi64
-  i32ToF32  : _root_.riscv_i32ToF32  = SoftFloat.Sail.riscv_i32ToF32
-  ui32ToF32 : _root_.riscv_ui32ToF32 = SoftFloat.Sail.riscv_ui32ToF32
-  i64ToF32  : _root_.riscv_i64ToF32  = SoftFloat.Sail.riscv_i64ToF32
-  ui64ToF32 : _root_.riscv_ui64ToF32 = SoftFloat.Sail.riscv_ui64ToF32
-  i32ToF64  : _root_.riscv_i32ToF64  = SoftFloat.Sail.riscv_i32ToF64
-  ui32ToF64 : _root_.riscv_ui32ToF64 = SoftFloat.Sail.riscv_ui32ToF64
-  i64ToF64  : _root_.riscv_i64ToF64  = SoftFloat.Sail.riscv_i64ToF64
-  ui64ToF64 : _root_.riscv_ui64ToF64 = SoftFloat.Sail.riscv_ui64ToF64
+/-! ## Hypothesis linking Sail's FP axioms to `SoftFloat.Sail` (`FPAxiomsEq` in `Spec.lean`) -/
 
 /-! ## Rounding mode resolution (`select_instr_or_fcsr_rm` ↔ `State.resolveRm`) -/
 
