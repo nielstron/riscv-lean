@@ -1,6 +1,7 @@
 import RISCV.User.SailEquiv.Spec
 import RISCV.User.SailEquiv.StateHelpers
 import RISCV.User.SailEquiv.ControlHelpers
+import RISCV.User.SailEquiv.MemHelpers
 import RISCV.User.SailEquiv.Base
 import RISCV.SailToRV64
 import RISCV.SailPureToInstructions
@@ -33,6 +34,64 @@ private theorem exec_branch_eq (op : BrOp) (rs1 rs2 : Reg) (off : BitVec 13) (le
       .ok (if evalBranch op (u.getX rs1) (u.getX rs2) then { u with pc := u.pc + sign_extend off } else u.next len) := by
   simp only [exec, pure, Except.pure, sign_extend, Sail.BitVec.signExtend]
   split <;> rfl
+
+private theorem setX_pc_eq (u : State) (rd : Reg) (v : BitVec 64) :
+    (u.setX rd v).pc = u.pc := by
+  simp [State.setX]; split <;> rfl
+
+private theorem execEquiv_load_aux {u : State} {σ : SailState} {len : BitVec 64}
+    (hrel : StateRel u σ) (hlen : ValidInstrLen len)
+    (imm : BitVec 12) (rs1 rd : Reg) (is_unsigned : Bool) (width : Nat)
+    (hw : (width ≤b LeanRV64D.Functions.xlen_bytes) = true)
+    {data : BitVec (8 * width)}
+    (hread : (vmem_read (.Regidx rs1) (sign_extend (m := 64) imm) width (.Load .Data) false false false).run
+      (setSailReg σ .nextPC (u.pc + len)) = .ok (.Ok data) (setSailReg σ .nextPC (u.pc + len))) :
+    ExecEquiv (execute_LOAD imm (.Regidx rs1) (.Regidx rd) is_unsigned width)
+      (.ok ((u.setX rd (extend_value is_unsigned data)).next len)) len u σ := by
+  have hrel1 := hrel.setSailReg_nextPC (u.pc + len)
+  obtain ⟨σ2, hw_run, hrel2, hnpc2⟩ := hrel1.wX_bits_run rd (extend_value is_unsigned data)
+  have hact : (execute_LOAD imm (.Regidx rs1) (.Regidx rd) is_unsigned width).run
+      (setSailReg σ .nextPC (u.pc + len)) = .ok RETIRE_SUCCESS σ2 := by
+    unfold execute_LOAD
+    simp only [LeanRV64D.assert, Sail.ConcurrencyInterfaceV1.PreSail.assert, hw, ↓reduceIte, pure_bind]
+    rw [sailM_bind_run _ _ _ hread]
+    dsimp only
+    rw [sailM_bind_run _ _ _ hw_run]
+    rfl
+  have hnpc2' : σ2.regs.get? .nextPC = some (u.pc + len) := by
+    rw [hnpc2]; exact setSailReg_get?_self σ .nextPC (u.pc + len)
+  have hres := execEquiv_of_retire hrel hact hnpc2' (next_pc_aligned hrel.pc_aligned hlen) hrel2
+  simpa [State.next, setX_pc_eq] using hres
+
+private theorem execEquiv_store_aux {u u' : State} {σ : SailState} {len : BitVec 64}
+    (hrel : StateRel u σ) (hlen : ValidInstrLen len)
+    (imm : BitVec 12) (rs1 rs2 : Reg) (width : Nat)
+    (hw : (width ≤b LeanRV64D.Functions.xlen_bytes) = true)
+    {data : BitVec (8 * width)}
+    (hdata : BitVec.setWidth (8 * width)
+      (Sail.BitVec.extractLsb (u.getX rs2) ((width *i 8) -i 1) 0) = data)
+    (hwrite : ∃ σ2,
+      (vmem_write (.Regidx rs1) (sign_extend (m := 64) imm) width data (.Store .Data) false false false).run
+        (setSailReg σ .nextPC (u.pc + len)) = .ok (.Ok true) σ2 ∧
+      StateRel u' σ2 ∧
+      σ2.regs.get? .nextPC = (setSailReg σ .nextPC (u.pc + len)).regs.get? .nextPC)
+    (hpc : u'.pc = u.pc) :
+    ExecEquiv (execute_STORE imm (.Regidx rs2) (.Regidx rs1) width)
+      (.ok (u'.next len)) len u σ := by
+  have hrel1 := hrel.setSailReg_nextPC (u.pc + len)
+  obtain ⟨σ2, hwr, hrel2, hnpc2⟩ := hwrite
+  have hact : (execute_STORE imm (.Regidx rs2) (.Regidx rs1) width).run
+      (setSailReg σ .nextPC (u.pc + len)) = .ok RETIRE_SUCCESS σ2 := by
+    unfold execute_STORE
+    simp only [LeanRV64D.assert, Sail.ConcurrencyInterfaceV1.PreSail.assert, hw, ↓reduceIte, pure_bind]
+    rw [sailM_bind_run _ _ _ (hrel1.xreg_eq rs2)]
+    rw [hdata]
+    rw [sailM_bind_run _ _ _ hwr]
+    rfl
+  have hnpc2' : σ2.regs.get? .nextPC = some (u.pc + len) := by
+    rw [hnpc2]; exact setSailReg_get?_self σ .nextPC (u.pc + len)
+  have hres := execEquiv_of_retire hrel hact hnpc2' (next_pc_aligned hrel.pc_aligned hlen) hrel2
+  simpa [State.next, hpc] using hres
 
 theorem exec_op_add_via_NTL_NTL_P1_equiv (len : BitVec 64) (hlen : ValidInstrLen len) (u : State) (σ : SailState) (hrel : StateRel u σ) :
     ExecEquiv (Pure.pure (execute_NTL ntl_type.NTL_P1)) (exec (Instr.op ROp.add (BitVec.ofNat 5 0) (BitVec.ofNat 5 0) (BitVec.ofNat 5 2)) len u) len u σ := by
@@ -72,7 +131,7 @@ theorem exec_fence_via_PAUSE_equiv (len : BitVec 64) (hlen : ValidInstrLen len) 
 
 theorem exec_opImm_ori_via_ZICBOP_equiv (cbop : cbop_zicbop) (rs1 : Reg) (imm : BitVec 12) (off : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (u : State) (σ : SailState) (hrel : StateRel u σ) :
     ExecEquiv (execute_ZICBOP cbop (regidx.Regidx rs1) off) (exec (Instr.opImm IOp.ori (BitVec.ofNat 5 0) rs1 imm) len u) len u σ := by
-  sorry
+  simpa [exec, pure, Except.pure, setX_zero] using execEquiv_zicbop hrel hlen cbop rs1 off
 
 theorem exec_lui_equiv (rd : Reg) (imm : BitVec 20) (len : BitVec 64) (hlen : ValidInstrLen len) (u : State) (σ : SailState) (hrel : StateRel u σ) :
     ExecEquiv (execute_UTYPE imm (regidx.Regidx rd) uop.LUI) (exec (Instr.lui rd imm) len u) len u σ := by
@@ -242,47 +301,92 @@ theorem exec_op_and_equiv (rd : Reg) (rs1 : Reg) (rs2 : Reg) (len : BitVec 64) (
 
 theorem exec_load_lb_equiv (u : State) (hres : ReservationAxioms u) (rd : Reg) (rs1 : Reg) (imm : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (σ : SailState) (hrel : StateRel u σ) (hmem : ValidMemRange (HAdd.hAdd (State.getX u rs1) (BitVec.signExtend 64 imm)) 1) :
     ExecEquiv (execute_LOAD imm (regidx.Regidx rs1) (regidx.Regidx rd) Bool.false 1) (exec (Instr.load LdOp.lb rd rs1 imm) len u) len u σ := by
-  sorry
+  have hrel1 := hrel.setSailReg_nextPC (u.pc + len)
+  have hread := vmem_read_data_1_run hrel1 rs1 (sign_extend (m := 64) imm) hmem
+  simpa [exec, pure, Except.pure, loadValue_lb_eq, sign_extend, Sail.BitVec.signExtend] using
+    execEquiv_load_aux hrel hlen imm rs1 rd false 1 rfl hread
 
 theorem exec_load_lbu_equiv (u : State) (hres : ReservationAxioms u) (rd : Reg) (rs1 : Reg) (imm : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (σ : SailState) (hrel : StateRel u σ) (hmem : ValidMemRange (HAdd.hAdd (State.getX u rs1) (BitVec.signExtend 64 imm)) 1) :
     ExecEquiv (execute_LOAD imm (regidx.Regidx rs1) (regidx.Regidx rd) Bool.true 1) (exec (Instr.load LdOp.lbu rd rs1 imm) len u) len u σ := by
-  sorry
+  have hrel1 := hrel.setSailReg_nextPC (u.pc + len)
+  have hread := vmem_read_data_1_run hrel1 rs1 (sign_extend (m := 64) imm) hmem
+  simpa [exec, pure, Except.pure, loadValue_lbu_eq, sign_extend, Sail.BitVec.signExtend] using
+    execEquiv_load_aux hrel hlen imm rs1 rd true 1 rfl hread
 
 theorem exec_load_lh_equiv (u : State) (hres : ReservationAxioms u) (rd : Reg) (rs1 : Reg) (imm : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (σ : SailState) (hrel : StateRel u σ) (hmem : ValidMemRange (HAdd.hAdd (State.getX u rs1) (BitVec.signExtend 64 imm)) 2) :
     ExecEquiv (execute_LOAD imm (regidx.Regidx rs1) (regidx.Regidx rd) Bool.false 2) (exec (Instr.load LdOp.lh rd rs1 imm) len u) len u σ := by
-  sorry
+  have hrel1 := hrel.setSailReg_nextPC (u.pc + len)
+  have hread := vmem_read_data_2_run hrel1 rs1 (sign_extend (m := 64) imm) hmem
+  simpa [exec, pure, Except.pure, loadValue_lh_eq, sign_extend, Sail.BitVec.signExtend] using
+    execEquiv_load_aux hrel hlen imm rs1 rd false 2 rfl hread
 
 theorem exec_load_lhu_equiv (u : State) (hres : ReservationAxioms u) (rd : Reg) (rs1 : Reg) (imm : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (σ : SailState) (hrel : StateRel u σ) (hmem : ValidMemRange (HAdd.hAdd (State.getX u rs1) (BitVec.signExtend 64 imm)) 2) :
     ExecEquiv (execute_LOAD imm (regidx.Regidx rs1) (regidx.Regidx rd) Bool.true 2) (exec (Instr.load LdOp.lhu rd rs1 imm) len u) len u σ := by
-  sorry
+  have hrel1 := hrel.setSailReg_nextPC (u.pc + len)
+  have hread := vmem_read_data_2_run hrel1 rs1 (sign_extend (m := 64) imm) hmem
+  simpa [exec, pure, Except.pure, loadValue_lhu_eq, sign_extend, Sail.BitVec.signExtend] using
+    execEquiv_load_aux hrel hlen imm rs1 rd true 2 rfl hread
 
 theorem exec_load_lw_equiv (u : State) (hres : ReservationAxioms u) (rd : Reg) (rs1 : Reg) (imm : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (σ : SailState) (hrel : StateRel u σ) (hmem : ValidMemRange (HAdd.hAdd (State.getX u rs1) (BitVec.signExtend 64 imm)) 4) :
     ExecEquiv (execute_LOAD imm (regidx.Regidx rs1) (regidx.Regidx rd) Bool.false 4) (exec (Instr.load LdOp.lw rd rs1 imm) len u) len u σ := by
-  sorry
+  have hrel1 := hrel.setSailReg_nextPC (u.pc + len)
+  have hread := vmem_read_data_4_run hrel1 rs1 (sign_extend (m := 64) imm) hmem
+  simpa [exec, pure, Except.pure, loadValue_lw_eq, sign_extend, Sail.BitVec.signExtend] using
+    execEquiv_load_aux hrel hlen imm rs1 rd false 4 rfl hread
 
 theorem exec_load_lwu_equiv (u : State) (hres : ReservationAxioms u) (rd : Reg) (rs1 : Reg) (imm : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (σ : SailState) (hrel : StateRel u σ) (hmem : ValidMemRange (HAdd.hAdd (State.getX u rs1) (BitVec.signExtend 64 imm)) 4) :
     ExecEquiv (execute_LOAD imm (regidx.Regidx rs1) (regidx.Regidx rd) Bool.true 4) (exec (Instr.load LdOp.lwu rd rs1 imm) len u) len u σ := by
-  sorry
+  have hrel1 := hrel.setSailReg_nextPC (u.pc + len)
+  have hread := vmem_read_data_4_run hrel1 rs1 (sign_extend (m := 64) imm) hmem
+  simpa [exec, pure, Except.pure, loadValue_lwu_eq, sign_extend, Sail.BitVec.signExtend] using
+    execEquiv_load_aux hrel hlen imm rs1 rd true 4 rfl hread
 
 theorem exec_load_ld_equiv (u : State) (hres : ReservationAxioms u) (rd : Reg) (rs1 : Reg) (imm : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (σ : SailState) (hrel : StateRel u σ) (hmem : ValidMemRange (HAdd.hAdd (State.getX u rs1) (BitVec.signExtend 64 imm)) 8) :
     ExecEquiv (execute_LOAD imm (regidx.Regidx rs1) (regidx.Regidx rd) Bool.false 8) (exec (Instr.load LdOp.ld rd rs1 imm) len u) len u σ := by
-  sorry
+  have hrel1 := hrel.setSailReg_nextPC (u.pc + len)
+  have hread := vmem_read_data_8_run hrel1 rs1 (sign_extend (m := 64) imm) hmem
+  simpa [exec, pure, Except.pure, loadValue_ld_eq, sign_extend, Sail.BitVec.signExtend] using
+    execEquiv_load_aux hrel hlen imm rs1 rd false 8 rfl hread
 
 theorem exec_store_sb_equiv (u : State) (hres : ReservationAxioms u) (rs1 : Reg) (rs2 : Reg) (imm : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (σ : SailState) (hrel : StateRel u σ) (hmem : ValidMemRange (HAdd.hAdd (State.getX u rs1) (BitVec.signExtend 64 imm)) 1) :
     ExecEquiv (execute_STORE imm (regidx.Regidx rs2) (regidx.Regidx rs1) 1) (exec (Instr.store StOp.sb rs1 rs2 imm) len u) len u σ := by
-  sorry
+  have hrel1 := hrel.setSailReg_nextPC (u.pc + len)
+  have hwrite := vmem_write_data_1_run hrel1 rs1 (sign_extend (m := 64) imm) hmem ((u.getX rs2).extractLsb' 0 8)
+  have hdata : BitVec.setWidth (8 * 1) (Sail.BitVec.extractLsb (u.getX rs2) ((1 *i 8) -i 1) 0) =
+      (u.getX rs2).extractLsb' 0 8 := by
+    simpa using store_extract_8_eq (u.getX rs2)
+  simpa [exec, pure, Except.pure, storeValue, sign_extend, Sail.BitVec.signExtend] using
+    execEquiv_store_aux hrel hlen imm rs1 rs2 1 rfl hdata hwrite (by simp [State.write8])
 
 theorem exec_store_sh_equiv (u : State) (hres : ReservationAxioms u) (rs1 : Reg) (rs2 : Reg) (imm : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (σ : SailState) (hrel : StateRel u σ) (hmem : ValidMemRange (HAdd.hAdd (State.getX u rs1) (BitVec.signExtend 64 imm)) 2) :
     ExecEquiv (execute_STORE imm (regidx.Regidx rs2) (regidx.Regidx rs1) 2) (exec (Instr.store StOp.sh rs1 rs2 imm) len u) len u σ := by
-  sorry
+  have hrel1 := hrel.setSailReg_nextPC (u.pc + len)
+  have hwrite := vmem_write_data_2_run hrel1 rs1 (sign_extend (m := 64) imm) hmem ((u.getX rs2).extractLsb' 0 16)
+  have hdata : BitVec.setWidth (8 * 2) (Sail.BitVec.extractLsb (u.getX rs2) ((2 *i 8) -i 1) 0) =
+      (u.getX rs2).extractLsb' 0 16 := by
+    simpa using store_extract_16_eq (u.getX rs2)
+  simpa [exec, pure, Except.pure, storeValue, sign_extend, Sail.BitVec.signExtend] using
+    execEquiv_store_aux hrel hlen imm rs1 rs2 2 rfl hdata hwrite (by simp [State.write16, State.write8])
 
 theorem exec_store_sw_equiv (u : State) (hres : ReservationAxioms u) (rs1 : Reg) (rs2 : Reg) (imm : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (σ : SailState) (hrel : StateRel u σ) (hmem : ValidMemRange (HAdd.hAdd (State.getX u rs1) (BitVec.signExtend 64 imm)) 4) :
     ExecEquiv (execute_STORE imm (regidx.Regidx rs2) (regidx.Regidx rs1) 4) (exec (Instr.store StOp.sw rs1 rs2 imm) len u) len u σ := by
-  sorry
+  have hrel1 := hrel.setSailReg_nextPC (u.pc + len)
+  have hwrite := vmem_write_data_4_run hrel1 rs1 (sign_extend (m := 64) imm) hmem ((u.getX rs2).extractLsb' 0 32)
+  have hdata : BitVec.setWidth (8 * 4) (Sail.BitVec.extractLsb (u.getX rs2) ((4 *i 8) -i 1) 0) =
+      (u.getX rs2).extractLsb' 0 32 := by
+    simpa using store_extract_32_eq (u.getX rs2)
+  simpa [exec, pure, Except.pure, storeValue, sign_extend, Sail.BitVec.signExtend] using
+    execEquiv_store_aux hrel hlen imm rs1 rs2 4 rfl hdata hwrite (by simp [State.write32, State.write16, State.write8])
 
 theorem exec_store_sd_equiv (u : State) (hres : ReservationAxioms u) (rs1 : Reg) (rs2 : Reg) (imm : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (σ : SailState) (hrel : StateRel u σ) (hmem : ValidMemRange (HAdd.hAdd (State.getX u rs1) (BitVec.signExtend 64 imm)) 8) :
     ExecEquiv (execute_STORE imm (regidx.Regidx rs2) (regidx.Regidx rs1) 8) (exec (Instr.store StOp.sd rs1 rs2 imm) len u) len u σ := by
-  sorry
+  have hrel1 := hrel.setSailReg_nextPC (u.pc + len)
+  have hwrite := vmem_write_data_8_run hrel1 rs1 (sign_extend (m := 64) imm) hmem (u.getX rs2)
+  have hdata : BitVec.setWidth (8 * 8) (Sail.BitVec.extractLsb (u.getX rs2) ((8 *i 8) -i 1) 0) =
+      u.getX rs2 := by
+    simpa using store_extract_64_eq (u.getX rs2)
+  simpa [exec, pure, Except.pure, storeValue, sign_extend, Sail.BitVec.signExtend] using
+    execEquiv_store_aux hrel hlen imm rs1 rs2 8 rfl hdata hwrite (by simp [State.write64, State.write32, State.write16, State.write8])
 
 theorem exec_opImm_addiw_equiv (rd : Reg) (rs1 : Reg) (imm : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (u : State) (σ : SailState) (hrel : StateRel u σ) :
     ExecEquiv (execute_ADDIW imm (regidx.Regidx rs1) (regidx.Regidx rd)) (exec (Instr.opImm IOp.addiw rd rs1 imm) len u) len u σ := by
