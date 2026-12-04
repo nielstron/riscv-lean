@@ -7,12 +7,15 @@ Equations that advance `runIO` by one instruction or one system call, for proofs
 programs: an ordinary instruction (`runIO_ok`; `runIO_ok_noAccess` when it has no data access, so
 the memory table stays as it is), a system call that returns (`runIO_ecall`) and one
 that ends the run (`runIO_ecall_done`); and the effect of the system calls `write` to standard
-output (`doSyscall_write_stdout`) and `exit` (`doSyscall_exit`).
+output and standard error (`doSyscall_write_stdout`, `doSyscall_write_stderr`), `read` from
+standard input (`doSyscall_read_stdin`, `read_stdin_eof`; every read length is possible,
+`stream_read_any`) and `exit` (`doSyscall_exit`). Writes to a stream append, so consecutive writes
+are seen as one write of their concatenation.
 -/
 
 namespace RV64.User.Env
 
-open RV64.User SysM
+open RV64.User SysM Sibyl
 
 theorem runIO_ok {n : Nat} {s s' : State} {w : World} {c : Choices} {pos : Nat} {M : Mem}
     (hw : wild w.regions s = none) (hs : step s = .ok s') (hM : s.mem = M.read) :
@@ -93,6 +96,14 @@ theorem write_stdout {σ : Sys} {c : Choices} {nr : Nat} {bs : ByteSeq} (hs : σ
   simp [hs]
   rfl
 
+theorem write_stderr {σ : Sys} {c : Choices} {nr : Nat} {bs : ByteSeq} (hs : σ.w.isStream 2 = true) :
+    Sys.write nr 2 bs c σ =
+      (.ok (), { σ with w := { σ.w with err := σ.w.err ++ bs },
+                        m := { σ.m.setX 10 (BitVec.ofInt 64 bs.length) with pc := σ.m.pc + 4 } }) := by
+  sysm_unfold [Sys.write, isStream, world]
+  simp [hs]
+  rfl
+
 theorem doSyscall_write_stdout {s : State} {w : World} {c : Choices} {pos : Nat} {M : Mem}
     (h : (s.getX 17).toNat = LinuxAbi.SYS_write) (hfd : ((s.getX 10).setWidth 32).toInt = 1)
     (hstream : w.isStream 1 = true)
@@ -111,5 +122,149 @@ theorem doSyscall_write_stdout {s : State} {w : World} {c : Choices} {pos : Nat}
   dsimp only
   rw [hfd, write_stdout (σ := ⟨s, w, pos, M⟩) hstream]
   simp
+
+theorem doSyscall_write_stderr {s : State} {w : World} {c : Choices} {pos : Nat} {M : Mem}
+    (h : (s.getX 17).toNat = LinuxAbi.SYS_write) (hfd : ((s.getX 10).setWidth 32).toInt = 2)
+    (hstream : w.isStream 2 = true)
+    (hr : SysM.inRegions w.regions (·.r) (s.getX 11).toNat (s.getX 12).toNat = true)
+    (hM : s.mem = M.read) :
+    ((doSyscall.run c).run).run ⟨s, w, pos, M⟩ =
+      (.ok (), ⟨{ s.setX 10 (BitVec.ofInt 64 (s.getX 12).toNat) with pc := s.pc + 4 },
+        { w with err := w.err ++ (List.range (s.getX 12).toNat).map fun i =>
+            (s.mem (BitVec.ofNat 64 ((s.getX 11).toNat + i))).toNat.toUInt8 }, pos, M⟩) := by
+  rw [hM, doSyscall_run h]
+  rw [show (handlers LinuxAbi.SYS_write).lookup LinuxAbi.SYS_write =
+      some (do Sys.write LinuxAbi.SYS_write (← argFd 0) (← readBytes (← argNat 1) (← argNat 2))) from rfl]
+  sysm_unfold [ExceptT.run, StateT.run, ReaderT.run, argFd, argNat, arg]
+  rw [show BitVec.ofNat 5 (10 + 1) = 11 from rfl, show BitVec.ofNat 5 (10 + 2) = 12 from rfl,
+    show BitVec.ofNat 5 (10 + 0) = 10 from rfl, readBytes_ok (σ := ⟨s, w, pos, M⟩) hr]
+  dsimp only
+  rw [hfd, write_stderr (σ := ⟨s, w, pos, M⟩) hstream]
+  simp
+
+/-! ## Evaluating system-call code
+
+`SysM` code runs as a function of the choice stream and the system-call state; these equations
+evaluate it one primitive at a time. -/
+
+namespace SysM
+
+theorem bind_run {α β : Type} (x : SysM α) (f : α → SysM β) (c : Choices) (σ : Sys) :
+    (x >>= f) c σ = match x c σ with
+      | (.ok a, σ') => f a c σ'
+      | (.error e, σ') => (.error e, σ') := by
+  sysm_unfold [ReaderT.run]
+  rcases x c σ with ⟨_ | _, _⟩ <;> rfl
+theorem pure_run {α : Type} (a : α) (c : Choices) (σ : Sys) : (pure a : SysM α) c σ = (.ok a, σ) := rfl
+theorem world_run (c : Choices) (σ : Sys) : world c σ = (.ok σ.w, σ) := rfl
+theorem isStream_run (fd : Nat) (c : Choices) (σ : Sys) : isStream fd c σ = (.ok (σ.w.isStream fd), σ) := rfl
+theorem choice_run (c : Choices) (σ : Sys) :
+    choice c σ = (.ok (c.next σ.pos), { σ with pos := σ.pos + 1 }) := rfl
+theorem modifyWorld_run (f : World → World) (c : Choices) (σ : Sys) :
+    modifyWorld f c σ = (.ok (), { σ with w := f σ.w }) := rfl
+theorem ret_run (v : Int) (c : Choices) (σ : Sys) :
+    ret v c σ = (.ok (), { σ with m := { σ.m.setX 10 (BitVec.ofInt 64 v) with pc := σ.m.pc + 4 } }) := rfl
+theorem checkAccess_run {perm : Region → Bool} {a n : Nat} (c : Choices) (σ : Sys)
+    (h : SysM.inRegions σ.w.regions perm a n = true) : checkAccess perm a n c σ = (.ok (), σ) := by
+  unfold checkAccess; rw [bind_run, world_run]; simp only [h]; rfl
+theorem writeBytes_run {a : Nat} {bs : ByteSeq} (c : Choices) (σ : Sys)
+    (h : SysM.inRegions σ.w.regions (·.w) a bs.length = true) :
+    writeBytes a bs c σ =
+      (.ok (), let M := (bs.zipIdx).foldl (fun M (b, i) => M.write (a + i) b) σ.mem
+               { σ with mem := M, m := { σ.m with mem := M.read } }) := by
+  unfold writeBytes; rw [bind_run, checkAccess_run c σ h]; rfl
+theorem argFd_run (i : Nat) (c : Choices) (σ : Sys) :
+    argFd i c σ = (.ok ((σ.m.getX (BitVec.ofNat 5 (10 + i))).setWidth 32).toInt, σ) := rfl
+theorem argNat_run (i : Nat) (c : Choices) (σ : Sys) :
+    argNat i c σ = (.ok (σ.m.getX (BitVec.ofNat 5 (10 + i))).toNat, σ) := rfl
+
+end SysM
+
+/-! ## Reading standard input -/
+
+/-- the memory table after writing `bs` at `a` -/
+def Mem.writeAll (M : Mem) (a : Nat) (bs : ByteSeq) : Mem :=
+  (bs.zipIdx).foldl (fun M (b, i) => M.write (a + i) b) M
+
+theorem read_stdin {σ : Sys} {c : Choices} {nr buf count : Nat} (hs : σ.w.isStream 0 = true)
+    (hc : count ≠ 0) (ha : σ.w.stdin ≠ [])
+    (hr : SysM.inRegions σ.w.regions (·.w) buf
+      (c.next σ.pos % Nat.min count σ.w.stdin.length + 1) = true) :
+    let n := c.next σ.pos % Nat.min count σ.w.stdin.length + 1
+    let M' := σ.mem.writeAll buf (σ.w.stdin.take n)
+    Sys.read nr 0 buf count c σ =
+      (.ok (), { σ with mem := M', pos := σ.pos + 1,
+                        w := { σ.w with stdin := σ.w.stdin.drop n },
+                        m := { ({ σ.m with mem := M'.read } : State).setX 10 (BitVec.ofInt 64 n) with
+                               pc := σ.m.pc + 4 } }) := by
+  intro n M'
+  have hl : (σ.w.stdin.take n).length = n := by
+    have hpos := List.length_pos_iff.mpr ha
+    have hm : 0 < Nat.min count σ.w.stdin.length ∧ Nat.min count σ.w.stdin.length ≤ σ.w.stdin.length := by
+      simp only [Nat.min_def]; split <;> omega
+    have := Nat.mod_lt (c.next σ.pos) hm.1
+    simp only [List.length_take, n]; omega
+  unfold Sys.read
+  rw [bind_run, isStream_run]; dsimp only
+  simp only [Int.toNat_zero, hs, decide_true, Bool.true_and, ↓reduceIte, Int.le_refl, ne_eq,
+    not_true_eq_false]
+  rw [bind_run, world_run]; dsimp only
+  simp only [hc, decide_false, Bool.false_or, List.length_eq_zero_iff, ha, ↓reduceIte,
+    Bool.false_eq_true]
+  rw [bind_run, choice_run]; dsimp only
+  rw [bind_run, writeBytes_run]
+  rotate_left
+  · show inRegions σ.w.regions (·.w) buf (List.take n σ.w.stdin).length = true
+    rw [hl]; exact hr
+  dsimp only
+  rw [bind_run, modifyWorld_run]; dsimp only
+  rw [ret_run]
+  rfl
+
+/-- At the end of standard input, or for a read of 0 bytes, `read` returns 0 and reads no
+choice. -/
+theorem read_stdin_eof {σ : Sys} {c : Choices} {nr buf count : Nat} (hs : σ.w.isStream 0 = true)
+    (h : count = 0 ∨ σ.w.stdin = []) :
+    Sys.read nr 0 buf count c σ =
+      (.ok (), { σ with m := { σ.m.setX 10 (BitVec.ofInt 64 0) with pc := σ.m.pc + 4 } }) := by
+  unfold Sys.read
+  rw [bind_run, isStream_run]; dsimp only
+  simp only [Int.toNat_zero, hs, decide_true, Bool.true_and, ↓reduceIte, Int.le_refl, ne_eq,
+    not_true_eq_false]
+  rw [bind_run, world_run]; dsimp only
+  have : (decide (count = 0) || decide (σ.w.stdin.length = 0)) = true := by
+    rcases h with h | h <;> simp [h]
+  rw [if_pos this, ret_run]
+
+/-- Every read length is possible: for `0 < n ≤ min count (available bytes)`, the choice value
+`n - 1` makes `read` return `n` (with `read_stdin`). -/
+theorem stream_read_any {count avail n : Nat} (h0 : 0 < n) (hn : n ≤ Nat.min count avail) :
+    (n - 1) % Nat.min count avail + 1 = n := by
+  rw [Nat.mod_eq_of_lt (by omega)]; omega
+
+/-- `read(0, buf, count)` from the registers, when standard input has bytes left. -/
+theorem doSyscall_read_stdin {s : State} {w : World} {c : Choices} {pos : Nat} {M : Mem}
+    (h : (s.getX 17).toNat = LinuxAbi.SYS_read) (hfd : ((s.getX 10).setWidth 32).toInt = 0)
+    (hs : w.isStream 0 = true) (hc : (s.getX 12).toNat ≠ 0) (ha : w.stdin ≠ [])
+    (hr : SysM.inRegions w.regions (·.w) (s.getX 11).toNat
+      (c.next pos % Nat.min (s.getX 12).toNat w.stdin.length + 1) = true) :
+    let n := c.next pos % Nat.min (s.getX 12).toNat w.stdin.length + 1
+    let M' := M.writeAll (s.getX 11).toNat (w.stdin.take n)
+    ((doSyscall.run c).run).run ⟨s, w, pos, M⟩ =
+      (.ok (), ⟨{ ({ s with mem := M'.read } : State).setX 10 (BitVec.ofInt 64 n) with
+                   pc := s.pc + 4 },
+                { w with stdin := w.stdin.drop n }, pos + 1, M'⟩) := by
+  intro n M'
+  rw [doSyscall_run h]
+  rw [show (handlers LinuxAbi.SYS_read).lookup LinuxAbi.SYS_read =
+      some (do Sys.read LinuxAbi.SYS_read (← argFd 0) (← argNat 1) (← argNat 2)) from rfl]
+  show (argFd 0 >>= fun fd => argNat 1 >>= fun b => argNat 2 >>= fun k =>
+    Sys.read LinuxAbi.SYS_read fd b k) c ⟨s, w, pos, M⟩ = _
+  rw [SysM.bind_run, SysM.argFd_run]; dsimp only
+  rw [SysM.bind_run, SysM.argNat_run]; dsimp only
+  rw [SysM.bind_run, SysM.argNat_run]; dsimp only
+  rw [show BitVec.ofNat 5 (10 + 1) = 11 from rfl, show BitVec.ofNat 5 (10 + 2) = 12 from rfl,
+    show BitVec.ofNat 5 (10 + 0) = 10 from rfl, hfd]
+  exact read_stdin (σ := ⟨s, w, pos, M⟩) hs hc ha hr
 
 end RV64.User.Env
