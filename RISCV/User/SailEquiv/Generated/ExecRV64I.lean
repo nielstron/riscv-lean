@@ -129,7 +129,7 @@ theorem exec_fence_via_PAUSE_equiv (len : BitVec 64) (hlen : ValidInstrLen len) 
     ExecEquiv (Pure.pure (execute_PAUSE Unit.unit)) (exec (Instr.fence) len u) len u σ := by
   exact execEquiv_pause hrel hlen
 
-theorem exec_opImm_ori_via_ZICBOP_equiv (cbop : cbop_zicbop) (rs1 : Reg) (imm : BitVec 12) (off : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (u : State) (σ : SailState) (hrel : StateRel u σ) :
+theorem exec_opImm_ori_via_ZICBOP_equiv (u : State) (hres : ReservationAxioms u) (cbop : cbop_zicbop) (rs1 : Reg) (imm : BitVec 12) (off : BitVec 12) (len : BitVec 64) (hlen : ValidInstrLen len) (σ : SailState) (hrel : StateRel u σ) :
     ExecEquiv (execute_ZICBOP cbop (regidx.Regidx rs1) off) (exec (Instr.opImm IOp.ori (BitVec.ofNat 5 0) rs1 imm) len u) len u σ := by
   simpa [exec, pure, Except.pure, setX_zero] using execEquiv_zicbop hrel hlen cbop rs1 off
 

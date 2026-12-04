@@ -419,6 +419,7 @@ structure DiscoveredLeaf where
 inductive LeafSlot where
   | fixed   (val : Expr)
   | symBool
+  | symEnum (ty : Expr) (defaultVal : Expr) (altVal : Expr)
   | symReg  (regProbeIdx : Nat)
   | symFreg (regProbeIdx : Nat)
   | symRm
@@ -426,29 +427,32 @@ inductive LeafSlot where
   deriving Inhabited
 
 def slotBinderType : LeafSlot → Option Expr
-  | .fixed _   => none
-  | .symBool   => some (mkConst ``Bool)
-  | .symReg _  => some (mkConst ``RV64.User.Reg)
-  | .symFreg _ => some (mkConst ``RV64.User.Reg)
-  | .symRm     => some (mkConst `LeanRV64D.Defs.rounding_mode)
-  | .symBv w   => some (mkApp (mkConst ``BitVec) (mkRawNatLit w))
+  | .fixed _        => none
+  | .symBool        => some (mkConst ``Bool)
+  | .symEnum ty _ _ => some ty
+  | .symReg _       => some (mkConst ``RV64.User.Reg)
+  | .symFreg _      => some (mkConst ``RV64.User.Reg)
+  | .symRm          => some (mkConst `LeanRV64D.Defs.rounding_mode)
+  | .symBv w        => some (mkApp (mkConst ``BitVec) (mkRawNatLit w))
 
 def slotWrapForSail (slot : LeafSlot) (fv : Expr) : Expr :=
   match slot with
-  | .fixed v   => v
-  | .symBool   => fv
-  | .symReg _  => mkApp (mkConst `LeanRV64D.Defs.regidx.Regidx) fv
-  | .symFreg _ => mkApp (mkConst `LeanRV64D.Defs.fregidx.Fregidx) fv
-  | .symRm     => fv
-  | .symBv _   => fv
+  | .fixed v       => v
+  | .symBool       => fv
+  | .symEnum _ _ _ => fv
+  | .symReg _      => mkApp (mkConst `LeanRV64D.Defs.regidx.Regidx) fv
+  | .symFreg _     => mkApp (mkConst `LeanRV64D.Defs.fregidx.Fregidx) fv
+  | .symRm         => fv
+  | .symBv _       => fv
 
 def slotDefaultProbe : LeafSlot → Expr
-  | .fixed v      => v
-  | .symBool      => mkConst ``Bool.false
-  | .symReg idx   => mkApp (mkConst `LeanRV64D.Defs.regidx.Regidx) (mkBv 5 (9 + idx))
-  | .symFreg idx  => mkApp (mkConst `LeanRV64D.Defs.fregidx.Fregidx) (mkBv 5 (9 + idx))
-  | .symRm        => mkConst `LeanRV64D.Defs.rounding_mode.RM_RTZ
-  | .symBv w      => mkBv w 2
+  | .fixed v       => v
+  | .symBool       => mkConst ``Bool.false
+  | .symEnum _ d _ => d
+  | .symReg idx    => mkApp (mkConst `LeanRV64D.Defs.regidx.Regidx) (mkBv 5 (9 + idx))
+  | .symFreg idx   => mkApp (mkConst `LeanRV64D.Defs.fregidx.Fregidx) (mkBv 5 (9 + idx))
+  | .symRm         => mkConst `LeanRV64D.Defs.rounding_mode.RM_RTZ
+  | .symBv w       => mkBv w (if w >= 7 then 32 else 2)
 
 def extractBvWidthAndVal? (e : Expr) : MetaM (Option (Nat × Nat)) := do
   let ty ← whnf (← inferType e)
@@ -512,228 +516,276 @@ def reconstructLeaf (isCompressed : Bool) (sailCtor : Name) (hasPayload : Bool)
   let tempNames := (List.range symSlotIndices.size).toArray.map fun i => Name.mkSimple s!"v{i}"
 
   withLocalDeclsDND (tempNames.zip symBinderTys) fun tmpFVars => do
-    let mut uiSymArgs := uiArgs₀
-    let mut mappedUiParamIdx : Array (Option Nat) := Array.replicate symSlotIndices.size none
-    let mut alignConstrainedSlot : Array Bool := Array.replicate symSlotIndices.size false
+    -- First pass: perturb each symbolic Sail slot to see which `uiArgs` indices it influences
+    let mut perturbedAt : Array (List Nat) := Array.replicate symSlotIndices.size []
+    let mut bvNegVal : Array (Option Nat) := Array.replicate symSlotIndices.size none
 
     for idx in [:symSlotIndices.size] do
       let k := symSlotIndices[idx]!
-      let fv := tmpFVars[idx]!
       match slots[k]! with
       | .fixed _ | .symBool => pure ()
+      | .symEnum _ _ altVal =>
+        let vals₁ := baseVals.set! k altVal
+        let some (_, ui₁) ← encodeAndDecodeProbe isCompressed (← mkSi vals₁)
+          | throwError "perturbation failed on {sailCtor} slot {k}"
+        let uiArgs₁ := ui₁.getAppArgs
+        let mut js : List Nat := []
+        for j in [:uiArgs₀.size] do
+          if uiArgs₀[j]! != uiArgs₁[j]! then js := js ++ [j]
+        perturbedAt := perturbedAt.set! idx js
       | .symReg _ =>
         let vals₁ := baseVals.set! k (mkApp (mkConst `LeanRV64D.Defs.regidx.Regidx) (mkBv 5 25))
         let some (_, ui₁) ← encodeAndDecodeProbe isCompressed (← mkSi vals₁)
           | throwError "perturbation failed on {sailCtor} slot {k}"
         let uiArgs₁ := ui₁.getAppArgs
+        let mut js : List Nat := []
         for j in [:uiArgs₀.size] do
-          if uiArgs₀[j]! != uiArgs₁[j]! then
-            uiSymArgs := uiSymArgs.set! j fv
-            if (mappedUiParamIdx[idx]!).isNone then mappedUiParamIdx := mappedUiParamIdx.set! idx (some j)
+          if uiArgs₀[j]! != uiArgs₁[j]! then js := js ++ [j]
+        perturbedAt := perturbedAt.set! idx js
       | .symFreg _ =>
         let vals₁ := baseVals.set! k (mkApp (mkConst `LeanRV64D.Defs.fregidx.Fregidx) (mkBv 5 25))
         let some (_, ui₁) ← encodeAndDecodeProbe isCompressed (← mkSi vals₁)
           | throwError "perturbation failed on {sailCtor} slot {k}"
         let uiArgs₁ := ui₁.getAppArgs
+        let mut js : List Nat := []
         for j in [:uiArgs₀.size] do
-          if uiArgs₀[j]! != uiArgs₁[j]! then
-            uiSymArgs := uiSymArgs.set! j fv
-            if (mappedUiParamIdx[idx]!).isNone then mappedUiParamIdx := mappedUiParamIdx.set! idx (some j)
+          if uiArgs₀[j]! != uiArgs₁[j]! then js := js ++ [j]
+        perturbedAt := perturbedAt.set! idx js
       | .symRm =>
         let vals₁ := baseVals.set! k (mkConst `LeanRV64D.Defs.rounding_mode.RM_RUP)
         let some (_, ui₁) ← encodeAndDecodeProbe isCompressed (← mkSi vals₁)
           | throwError "perturbation failed on {sailCtor} slot {k}"
         let uiArgs₁ := ui₁.getAppArgs
-        let rmFwd ← mkAppM `LeanRV64D.Functions.encdec_rounding_mode_forwards #[fv]
+        let mut js : List Nat := []
         for j in [:uiArgs₀.size] do
-          if uiArgs₀[j]! != uiArgs₁[j]! then
-            uiSymArgs := uiSymArgs.set! j rmFwd
-            if (mappedUiParamIdx[idx]!).isNone then mappedUiParamIdx := mappedUiParamIdx.set! idx (some j)
+          if uiArgs₀[j]! != uiArgs₁[j]! then js := js ++ [j]
+        perturbedAt := perturbedAt.set! idx js
       | .symBv w =>
-        let vals₆ := baseVals.set! k (mkBv w 6)
+        let step := if w >= 7 then 32 else 2
+        let altProbe := if w >= 7 then 64 else 6
+        let vals₆ := baseVals.set! k (mkBv w altProbe)
         let some (_, ui₆) ← encodeAndDecodeProbe isCompressed (← mkSi vals₆)
-          | throwError "perturbation 6 failed on {sailCtor} slot {k}"
+          | throwError "perturbation {altProbe} failed on {sailCtor} slot {k}"
         let uiArgs₆ := ui₆.getAppArgs
-        let negProbeVal := (2 ^ w) - 2
+        let negProbeVal := (2 ^ w) - step
         let valsNeg := baseVals.set! k (mkBv w negProbeVal)
         let some (_, uiNeg) ← encodeAndDecodeProbe isCompressed (← mkSi valsNeg)
-          | throwError "perturbation -2 failed on {sailCtor} slot {k}"
+          | throwError "perturbation -{step} failed on {sailCtor} slot {k}"
         let uiArgsNeg := uiNeg.getAppArgs
-        -- Check odd probe `1#w` to detect bit-0 alignment requirement (`JAL`, `BTYPE`)
-        let valsOdd := baseVals.set! k (mkBv w 1)
-        let oddRes? ← encodeAndDecodeProbe isCompressed (← mkSi valsOdd)
-
+        let mut js : List Nat := []
         for j in [:uiArgs₀.size] do
           if uiArgs₀[j]! != uiArgs₆[j]! then
-            if (mappedUiParamIdx[idx]!).isNone then mappedUiParamIdx := mappedUiParamIdx.set! idx (some j)
-            let some (uW, _) ← extractBvWidthAndVal? uiArgs₆[j]!
-              | throwError "expected BitVec at {uCtorName} arg {j}"
-            let some (_, vNeg) ← extractBvWidthAndVal? uiArgsNeg[j]!
-              | throwError "expected BitVec at neg probe"
-            let mappedExpr ←
-              if uW == w then
-                pure fv
-              else if vNeg == (2 ^ uW) - 2 then
-                mkAppM ``BitVec.signExtend #[mkRawNatLit uW, fv]
-              else
-                mkAppM ``BitVec.setWidth #[mkRawNatLit uW, fv]
-            uiSymArgs := uiSymArgs.set! j mappedExpr
-            -- Check if odd probe failed or did not produce `1` in `uiArgsOdd[j]`
-            match oddRes? with
-            | none => alignConstrainedSlot := alignConstrainedSlot.set! idx true
-            | some (_, uiOdd) =>
-              let some (_, vOdd) ← extractBvWidthAndVal? uiOdd.getAppArgs[j]! | pure ()
-              if vOdd != 1 then
-                alignConstrainedSlot := alignConstrainedSlot.set! idx true
+            js := js ++ [j]
+            if let some (_, vNeg) ← extractBvWidthAndVal? uiArgsNeg[j]! then
+              bvNegVal := bvNegVal.set! idx (some vNeg)
+        perturbedAt := perturbedAt.set! idx js
 
-    -- Build preliminary symbolic `si` to inspect `execute_<OP>` parameter names for Sail-only slots
-    let mut tmpSlotVals : Array Expr := #[]
-    let mut sPtr := 0
-    for k in [:slots.size] do
-      if (slotBinderType slots[k]!).isSome then
-        tmpSlotVals := tmpSlotVals.push (slotWrapForSail slots[k]! tmpFVars[sPtr]!)
-        sPtr := sPtr + 1
-      else
-        tmpSlotVals := tmpSlotVals.push (slotDefaultProbe slots[k]!)
-    let tmpSi ← mkSi tmpSlotVals
-    let tmpExec ← unfoldSailDispatch `LeanRV64D.Functions.execute tmpSi
-    let execFnNames ← match tmpExec.getAppFn.constName? with
-      | some fnNm => getBinderNames fnNm
-      | none => pure #[]
-    let execCallArgs := tmpExec.getAppArgs
+    -- Count how many Sail slots write into each `uiArgs[j]`
+    let mut perturbCount : Array Nat := Array.replicate uiArgs₀.size 0
+    for idx in [:symSlotIndices.size] do
+      for j in perturbedAt[idx]! do
+        perturbCount := perturbCount.set! j (perturbCount[j]! + 1)
 
-    -- Choose clean, canonical binder names & sort binders in `Instr` parameter order first, then Sail-only
-    let orderKey (idx : Nat) : Nat :=
-      match mappedUiParamIdx[idx]! with
-      | some j => j
-      | none   => 100 + idx
-    let sortedIdxs := (List.range symSlotIndices.size).toArray.qsort fun a b => orderKey a < orderKey b
+    -- Collect any composite `ui` operands (`perturbCount[j] >= 2`, e.g. `ZICBOP` `cbop` + `offset` -> `imm`)
+    let mut compositeUiIdxs : Array Nat := #[]
+    for j in [:uiArgs₀.size] do
+      if perturbCount[j]! >= 2 then
+        compositeUiIdxs := compositeUiIdxs.push j
 
-    let mut chosenNames : Array String := #[]
-    let mut usedNames : List String := ["u", "σ", "len", "hfp", "hres", "hrel", "hlen", "hmem"]
-    for idx in sortedIdxs do
-      let rawName : String :=
-        match mappedUiParamIdx[idx]! with
-        | some j =>
-          if h : j < uParamNames.size then sanitizeIdent uParamNames[j].toString
-          else s!"x{idx}"
-        | none => Id.run do
-          -- Find in `execCallArgs`
-          let fv := tmpFVars[idx]!
-          let mut found? : Option String := none
-          for aIdx in [:execCallArgs.size] do
-            if (execCallArgs[aIdx]!.find? (· == fv)).isSome then
-              if aIdx < execFnNames.size then
-                found? := some (sanitizeIdent execFnNames[aIdx]!.toString)
-                break
-          return found?.getD s!"s{idx}"
-      let mut finalName := rawName
-      let mut suffix := 2
-      while usedNames.contains finalName do
-        finalName := s!"{rawName}{suffix}"
-        suffix := suffix + 1
-      usedNames := finalName :: usedNames
-      chosenNames := chosenNames.push finalName
+    let compNames := compositeUiIdxs.map fun j => Name.mkSimple s!"cu{j}"
+    let mut compTys : Array Expr := #[]
+    for j in compositeUiIdxs do
+      compTys := compTys.push (← inferType uiArgs₀[j]!)
 
-    -- Now open properly-named FVars in `sortedIdxs` order and build all final `Expr`s & strings!
-    let finalDecls := sortedIdxs.zipWith (fun idx nm => (Name.mkSimple nm, symBinderTys[idx]!)) chosenNames
-    withLocalDeclsDND finalDecls fun finalFVars => do
-      -- Map from original `tmpFVars` to `finalFVars`
-      let mut substPairs : Array (Expr × Expr) := #[]
-      for pos in [:sortedIdxs.size] do
-        substPairs := substPairs.push (tmpFVars[sortedIdxs[pos]!]!, finalFVars[pos]!)
-      let substTmp (e : Expr) : Expr :=
-        substPairs.foldl (fun acc (oldFv, newFv) => acc.replace fun sub => if sub == oldFv then some newFv else none) e
+    withLocalDeclsDND (compNames.zip compTys) fun compFVars => do
+      let allTmpFVars := tmpFVars ++ compFVars
+      let allSymTys := symBinderTys ++ compTys
+      let mut uiSymArgs := uiArgs₀
+      let mut mappedUiParamIdx : Array (Option Nat) := Array.replicate allTmpFVars.size none
 
-      let uiFinal := mkAppN (mkConst uCtorName) (uiSymArgs.map substTmp)
-      let siFinal := substTmp tmpSi
-      let execFinal ← unfoldSailDispatch `LeanRV64D.Functions.execute siFinal
+      for cPos in [:compositeUiIdxs.size] do
+        let j := compositeUiIdxs[cPos]!
+        uiSymArgs := uiSymArgs.set! j compFVars[cPos]!
+        mappedUiParamIdx := mappedUiParamIdx.set! (tmpFVars.size + cPos) (some j)
 
-      -- Kernel-level sanity checks: `execute siFinal` MUST be defEq to `execFinal` and contain no `sorry`!
-      let rawExec ← mkAppM `LeanRV64D.Functions.execute #[siFinal]
-      if !(← withTransparency .all (isDefEq rawExec execFinal)) then
-        throwError "execute reduction NOT defEq for {sailCtor}"
-      if execFinal.hasSorry || uiFinal.hasSorry || siFinal.hasSorry then
-        throwError "unexpected sorry in {sailCtor}"
+      for idx in [:symSlotIndices.size] do
+        let k := symSlotIndices[idx]!
+        let fv := tmpFVars[idx]!
+        for j in perturbedAt[idx]! do
+          if perturbCount[j]! == 1 then
+            if (mappedUiParamIdx[idx]!).isNone then
+              mappedUiParamIdx := mappedUiParamIdx.set! idx (some j)
+            match slots[k]! with
+            | .symReg _ | .symFreg _ | .symEnum _ _ _ =>
+              uiSymArgs := uiSymArgs.set! j fv
+            | .symRm =>
+              let rmFwd ← mkAppM `LeanRV64D.Functions.encdec_rounding_mode_forwards #[fv]
+              uiSymArgs := uiSymArgs.set! j rmFwd
+            | .symBv w =>
+              let step := if w >= 7 then 32 else 2
+              let some (uW, _) ← extractBvWidthAndVal? uiArgs₀[j]!
+                | throwError "expected BitVec at {uCtorName} arg {j}"
+              let vNeg := (bvNegVal[idx]!).getD 0
+              let mappedExpr ←
+                if uW == w then
+                  pure fv
+                else if vNeg == (2 ^ uW) - step then
+                  mkAppM ``BitVec.signExtend #[mkRawNatLit uW, fv]
+                else
+                  mkAppM ``BitVec.setWidth #[mkRawNatLit uW, fv]
+              uiSymArgs := uiSymArgs.set! j mappedExpr
+            | _ => pure ()
 
-      -- Extra alignment hypotheses
-      let mut extraHyps : Array (String × String) := #[]
-      let mut hasAlign := false
-      for pos in [:sortedIdxs.size] do
-        let origIdx := sortedIdxs[pos]!
-        if alignConstrainedSlot[origIdx]! then
-          hasAlign := true
-          let fv := finalFVars[pos]!
-          let bit0 ← mkAppM ``BitVec.extractLsb' #[mkRawNatLit 0, mkRawNatLit 1, fv]
-          let eqProp ← mkEq bit0 (mkBv 1 0)
-          extraHyps := extraHyps.push (s!"h{chosenNames[pos]!}", ← ppClean eqProp)
-
-      -- Memory validity hypothesis via unfolding `InstrMemValid` (without unfolding `ValidMemRange`)
-      let memValidStr? ← withLocalDeclD `u (mkConst ``RV64.User.State) fun uFv => do
-        let mut mv := mkApp2 (mkConst `RV64.User.SailEquiv.InstrMemValid) uiFinal uFv
-        for _ in [:8] do
-          if let some nm := mv.getAppFn.constName? then
-            if nm == `RV64.User.SailEquiv.InstrMemValid || hasSubstr nm.toString ".match_" || hasSubstr nm.toString "._sparseCasesOn_" then
-              if let some next ← unfoldDefinition? mv then
-                mv ← whnfCore next
-                continue
-          break
-        if mv.isConstOf ``True then
-          pure none
+      -- Build preliminary symbolic `si` to inspect `execute_<OP>` parameter names for Sail-only slots
+      let mut tmpSlotVals : Array Expr := #[]
+      let mut sPtr := 0
+      for k in [:slots.size] do
+        if (slotBinderType slots[k]!).isSome then
+          tmpSlotVals := tmpSlotVals.push (slotWrapForSail slots[k]! tmpFVars[sPtr]!)
+          sPtr := sPtr + 1
         else
-          if mv.isAppOfArity `RV64.User.SailEquiv.ValidMemRange 2 then
-            if let some wVal ← evalNat (← reduce mv.appArg!) then
-              mv := mkApp2 mv.appFn!.appFn! mv.appFn!.appArg! (mkRawNatLit wVal)
-          pure (some (← ppClean mv))
+          tmpSlotVals := tmpSlotVals.push (slotDefaultProbe slots[k]!)
+      let tmpSi ← mkSi tmpSlotVals
+      let tmpExec ← unfoldSailDispatch `LeanRV64D.Functions.execute tmpSi
+      let execFnNames ← match tmpExec.getAppFn.constName? with
+        | some fnNm => getBinderNames fnNm
+        | none => pure #[]
+      let execCallArgs := tmpExec.getAppArgs
 
-      -- Full transitive constant cone of `execFinal` for `FPAxiomsEq` and `ReservationAxioms`
-      let execCone ← collectCone 64 execFinal
-      let needsFP := execCone.any fun nm =>
-        nm.getPrefix == .anonymous && (nm.getString!.startsWith "riscv_f" ||
-          nm.getString!.startsWith "riscv_i" || nm.getString!.startsWith "riscv_ui")
-      let needsRes := execCone.any fun nm =>
-        nm == `match_reservation || nm == `load_reservation ||
-        nm == `cancel_reservation || nm == `sys_enable_experimental_extensions
+      -- Choose clean, canonical binder names & sort binders in `Instr` parameter order first, then Sail-only
+      let orderKey (idx : Nat) : Nat :=
+        if idx < symSlotIndices.size && (slots[symSlotIndices[idx]!]! matches .symEnum _ _ _) then
+          idx
+        else match mappedUiParamIdx[idx]! with
+        | some j => 10 + j
+        | none   => 100 + idx
+      let sortedIdxs := (List.range allTmpFVars.size).toArray.qsort fun a b => orderKey a < orderKey b
 
-      -- Is this a canonical 1-to-1 leaf (every `BitVec` arg in `uiFinal` contains an FVar, not a closed constant like `0#5` or `signExtend`)?
-      let hasConstantBvInUi ← uiFinal.getAppArgs.anyM fun a => do
-        let ty ← whnf (← inferType a)
-        return ty.isAppOfArity ``BitVec 1 && !a.isFVar &&
-          !(a.getAppFn.isConstOf `LeanRV64D.Functions.encdec_rounding_mode_forwards)
-      let hasUnmappedRegOrBv := (List.range symSlotIndices.size).any fun idx =>
-        (mappedUiParamIdx[idx]!).isNone && !(slots[symSlotIndices[idx]!]! matches .symBool)
-      let isCanonical := !isCompressed && !hasConstantBvInUi &&
-        (sailCtor != `LeanRV64D.Defs.instruction.PAUSE) &&
-        (sailCtor != `LeanRV64D.Defs.instruction.FENCE_TSO) &&
-        (!hasUnmappedRegOrBv || uCtorName == ``RV64.User.Instr.fence || uCtorName == ``RV64.User.Instr.fencei)
+      let mut chosenNames : Array String := #[]
+      let mut usedNames : List String := ["u", "σ", "len", "hfp", "hres", "hrel", "hlen", "hmem"]
+      for idx in sortedIdxs do
+        let rawName : String :=
+          match mappedUiParamIdx[idx]! with
+          | some j =>
+            if h : j < uParamNames.size then sanitizeIdent uParamNames[j].toString
+            else s!"x{idx}"
+          | none => Id.run do
+            -- Find in `execCallArgs`
+            let fv := allTmpFVars[idx]!
+            let mut found? : Option String := none
+            for aIdx in [:execCallArgs.size] do
+              if (execCallArgs[aIdx]!.find? (· == fv)).isSome then
+                if aIdx < execFnNames.size then
+                  found? := some (sanitizeIdent execFnNames[aIdx]!.toString)
+                  break
+            return found?.getD s!"s{idx}"
+        let mut finalName := rawName
+        let mut suffix := 2
+        while usedNames.contains finalName do
+          finalName := s!"{rawName}{suffix}"
+          suffix := suffix + 1
+        usedNames := finalName :: usedNames
+        chosenNames := chosenNames.push finalName
 
-      let grp ← classifyExtGroup isCompressed siFinal uiFinal
-      let primaryName ← derivePrimaryName uiFinal
-      let uiTemplate ← mkLambdaFVars finalFVars uiFinal
-      let userStr ← ppClean uiFinal
-      let sailStr ← ppClean siFinal
-      let sailCallStr ← ppClean execFinal
-      let binders := sortedIdxs.zipWith (fun idx nm => { name := nm, ty := symBinderTys[idx]! : SymBinder }) chosenNames
+      -- Now open properly-named FVars in `sortedIdxs` order and build all final `Expr`s & strings!
+      let finalDecls := sortedIdxs.zipWith (fun idx nm => (Name.mkSimple nm, allSymTys[idx]!)) chosenNames
+      withLocalDeclsDND finalDecls fun finalFVars => do
+        -- Map from original `allTmpFVars` to `finalFVars`
+        let mut substPairs : Array (Expr × Expr) := #[]
+        for pos in [:sortedIdxs.size] do
+          substPairs := substPairs.push (allTmpFVars[sortedIdxs[pos]!]!, finalFVars[pos]!)
+        let substTmp (e : Expr) : Expr :=
+          substPairs.foldl (fun acc (oldFv, newFv) => acc.replace fun sub => if sub == oldFv then some newFv else none) e
 
-      return {
-        primaryName
-        ctorName := primaryName -- finalized after collision check
-        sailCtor
-        grp
-        binders
-        extraHyps
-        hasAlignHyp := hasAlign
-        isBadRm := false
-        isCanonical
-        uiTemplate
-        userStr
-        sailStr
-        sailCallStr
-        memValidStr?
-        needsFP
-        needsRes
-        probeWord? := if isCompressed then none else some probeBits₀
-      }
+        let uiFinal := mkAppN (mkConst uCtorName) (uiSymArgs.map substTmp)
+        let siFinal := substTmp tmpSi
+        let execFinal ← unfoldSailDispatch `LeanRV64D.Functions.execute siFinal
+
+        -- Kernel-level sanity checks: `execute siFinal` MUST be defEq to `execFinal` and contain no `sorry`!
+        let rawExec ← mkAppM `LeanRV64D.Functions.execute #[siFinal]
+        if !(← withTransparency .all (isDefEq rawExec execFinal)) then
+          throwError "execute reduction NOT defEq for {sailCtor}"
+        if execFinal.hasSorry || uiFinal.hasSorry || siFinal.hasSorry then
+          throwError "unexpected sorry in {sailCtor}"
+
+        -- Extra syntactic well-formedness hypotheses directly from `Spec.WellFormedInstr` (`JAL`, `BTYPE`, etc.)
+        let mut extraHyps : Array (String × String) := #[]
+        let wfExpr ← whnf (mkApp (mkConst `RV64.User.SailEquiv.WellFormedInstr) uiFinal)
+        let hasAlign := !wfExpr.isConstOf ``True && wfExpr.hasFVar
+        if hasAlign then
+          let mut hypName := "hwf"
+          for pos in [:finalFVars.size] do
+            if (wfExpr.find? (· == finalFVars[pos]!)).isSome then
+              hypName := s!"h{chosenNames[pos]!}"
+              break
+          extraHyps := extraHyps.push (hypName, ← ppClean wfExpr)
+
+        -- Memory validity hypothesis via unfolding `InstrMemValid` (without unfolding `ValidMemRange`)
+        let memValidStr? ← withLocalDeclD `u (mkConst ``RV64.User.State) fun uFv => do
+          let mut mv := mkApp2 (mkConst `RV64.User.SailEquiv.InstrMemValid) uiFinal uFv
+          for _ in [:8] do
+            if let some nm := mv.getAppFn.constName? then
+              if nm == `RV64.User.SailEquiv.InstrMemValid || hasSubstr nm.toString ".match_" || hasSubstr nm.toString "._sparseCasesOn_" then
+                if let some next ← unfoldDefinition? mv then
+                  mv ← whnfCore next
+                  continue
+            break
+          if mv.isConstOf ``True then
+            pure none
+          else
+            if mv.isAppOfArity `RV64.User.SailEquiv.ValidMemRange 2 then
+              if let some wVal ← evalNat (← reduce mv.appArg!) then
+                mv := mkApp2 mv.appFn!.appFn! mv.appFn!.appArg! (mkRawNatLit wVal)
+            pure (some (← ppClean mv))
+
+        -- Full transitive constant cone of `execFinal` for `FPAxiomsEq` and `ReservationAxioms`
+        let execCone ← collectCone 64 execFinal
+        let needsFP := execCone.any fun nm =>
+          nm.getPrefix == .anonymous && (nm.getString!.startsWith "riscv_f" ||
+            nm.getString!.startsWith "riscv_i" || nm.getString!.startsWith "riscv_ui")
+        let needsRes := execCone.any fun nm =>
+          nm == `match_reservation || nm == `load_reservation ||
+          nm == `cancel_reservation || nm == `sys_enable_experimental_extensions
+
+        -- Is this a canonical 1-to-1 leaf (every `BitVec` arg in `uiFinal` contains an FVar, not a closed constant like `0#5` or `signExtend`)?
+        let hasConstantBvInUi ← uiFinal.getAppArgs.anyM fun a => do
+          let ty ← whnf (← inferType a)
+          return ty.isAppOfArity ``BitVec 1 && !a.isFVar &&
+            !(a.getAppFn.isConstOf `LeanRV64D.Functions.encdec_rounding_mode_forwards)
+        let hasUnmappedRegOrBv := (List.range symSlotIndices.size).any fun idx =>
+          (mappedUiParamIdx[idx]!).isNone && !(slots[symSlotIndices[idx]!]! matches .symBool)
+        let isCanonical := !isCompressed && !hasConstantBvInUi &&
+          (sailCtor != `LeanRV64D.Defs.instruction.PAUSE) &&
+          (sailCtor != `LeanRV64D.Defs.instruction.FENCE_TSO) &&
+          (!hasUnmappedRegOrBv || uCtorName == ``RV64.User.Instr.fence || uCtorName == ``RV64.User.Instr.fencei)
+
+        let grp ← classifyExtGroup isCompressed siFinal uiFinal
+        let primaryName ← derivePrimaryName uiFinal
+        let uiTemplate ← mkLambdaFVars finalFVars uiFinal
+        let userStr ← ppClean uiFinal
+        let sailStr ← ppClean siFinal
+        let sailCallStr ← ppClean execFinal
+        let binders := sortedIdxs.zipWith (fun idx nm => { name := nm, ty := allSymTys[idx]! : SymBinder }) chosenNames
+
+        return {
+          primaryName
+          ctorName := primaryName -- finalized after collision check
+          sailCtor
+          grp
+          binders
+          extraHyps
+          hasAlignHyp := hasAlign
+          isBadRm := false
+          isCanonical
+          uiTemplate
+          userStr
+          sailStr
+          sailCallStr
+          memValidStr?
+          needsFP
+          needsRes
+          probeWord? := if isCompressed then none else some probeBits₀
+        }
 
 /-! ## Synthesizing reserved-`rm` (`5#3 ∨ 6#3` ↔ `.ILLEGAL raw`) entries via reflection -/
 
@@ -840,6 +892,7 @@ def discoverAll : MetaM (Array DiscoveredLeaf × Array (Nat × Nat × List Strin
 
     -- Check if every leaf type is either finite, a standard symbolic operand, or `cregidx`/`cfregidx`
     let mut nonBoolFiniteChoices : List (List (Option Expr)) := [[]]
+    let mut finiteEnumPositions : Array (Nat × Expr × List Expr) := #[]
     let mut boolPositions : Array Nat := #[]
     let mut baseSlots : Array (Option LeafSlot) := #[]
     let mut cOnlyProbes : Array (Option Expr) := #[]
@@ -855,6 +908,8 @@ def discoverAll : MetaM (Array DiscoveredLeaf × Array (Nat × Nat × List Strin
         nonBoolFiniteChoices := nonBoolFiniteChoices.map (· ++ [none])
       else match ← enumFiniteType? lty with
         | some vals =>
+          if vals.length >= 2 then
+            finiteEnumPositions := finiteEnumPositions.push (k, lty, vals)
           baseSlots := baseSlots.push none
           cOnlyProbes := cOnlyProbes.push none
           nonBoolFiniteChoices := nonBoolFiniteChoices.flatMap fun acc => vals.map fun v => acc ++ [some v]
@@ -879,6 +934,49 @@ def discoverAll : MetaM (Array DiscoveredLeaf × Array (Nat × Nat × List Strin
     if !supported then continue
 
     let hasCOnly := cOnlyProbes.any (·.isSome)
+
+    -- Check if a single finite-enum slot co-encodes into the same `BitVec` `ui` argument as a
+    -- `.symBv` slot without changing `derivePrimaryName` (e.g. `ZICBOP` `cbop` + `offset` -> `imm`)
+    if !hasCOnly && finiteEnumPositions.size == 1 then
+      let (ep, eTy, vals) := finiteEnumPositions[0]!
+      if let some bvPos := (List.range baseSlots.size).find? (fun k => baseSlots[k]! matches some (.symBv _)) then
+        let mkProbeAt (epVal : Expr) (bvAlt : Bool) : MetaM Expr := do
+          let mut pvals : Array Expr := #[]
+          for k in [:leafTys.length] do
+            if k == ep then
+              pvals := pvals.push epVal
+            else if k == bvPos && bvAlt then
+              let some (.symBv w) := baseSlots[k]! | unreachable!
+              pvals := pvals.push (mkBv w (if w >= 7 then 64 else 6))
+            else if leafTys[k]!.isConstOf ``Bool then
+              pvals := pvals.push (mkConst ``Bool.false)
+            else
+              pvals := pvals.push (slotDefaultProbe (baseSlots[k]!.get!))
+          if !hasPayload then return mkConst ctorName
+          else return mkApp (mkConst ctorName) (← packProdExprs pvals.toList)
+        let mut enumUis : Array Expr := #[]
+        let mut allOk := true
+        for v in vals do
+          match ← encodeAndDecodeProbe isCompressed (← mkProbeAt v false) with
+          | some (_, u) => enumUis := enumUis.push u
+          | none => allOk := false
+        if allOk && enumUis.size >= 2 then
+          let pName₀ ← derivePrimaryName enumUis[0]!
+          let mut samePrimary := true
+          for u in enumUis do
+            if (← derivePrimaryName u) != pName₀ then samePrimary := false
+          if samePrimary then
+            if let some (_, uiBvAlt) ← encodeAndDecodeProbe isCompressed (← mkProbeAt vals[0]! true) then
+              let args₀ := enumUis[0]!.getAppArgs
+              let args₁ := enumUis[1]!.getAppArgs
+              let argsBv := uiBvAlt.getAppArgs
+              let mut coEncoded := false
+              for j in [:args₀.size] do
+                if args₀[j]! != args₁[j]! && args₀[j]! != argsBv[j]! then
+                  coEncoded := true
+              if coEncoded then
+                baseSlots := baseSlots.set! ep (some (.symEnum eTy vals[0]! vals[1]!))
+                nonBoolFiniteChoices := [List.replicate leafTys.length none]
 
     -- Test `Bool` invariance (`aq`, `rl` in atomics vs `is_unsigned` in `LOAD`/`DIV`/`FCVT`)
     let mut invariantBools : Array Bool := Array.replicate leafTys.length false
@@ -1007,6 +1105,8 @@ def defaultTermForSailBinder (ty : Expr) : MetaM Expr := do
   if tyW.isAppOfArity ``BitVec 1 then
     if let some w ← evalNat (← reduce tyW.appArg!) then
       return mkBv w 0
+  if let some vals ← enumFiniteType? tyW then
+    if let v :: _ := vals then return v
   throwError "cannot synthesize default value for Sail-only binder of type {← ppExpr ty}"
 
 /-- Unify a symbolic `RV64.User.Instr` leaf `uiLeaf` against discovered `InstrRel` entries via
@@ -1381,9 +1481,178 @@ def emitDecode16 (rvcList : Array (Nat × Nat × List String)) : String := Id.ru
   ]
   return String.intercalate "\n" lines.toList ++ "\n"
 
+/-! ## Generating `CheckStatements.lean` (read-only kernel statement & axiom verifier) -/
+
+def emitCheckStatements (leaves : Array DiscoveredLeaf) (rvcList : Array (Nat × Nat × List String)) : MetaM String := do
+  let mut opcMap : Std.HashMap Nat (List String) := {}
+  for l in leaves do
+    if let some w := l.probeWord? then
+      let opc := w % 128
+      let prev := opcMap.getD opc []
+      let sName := l.sailCtor.getString!
+      if !prev.contains sName then
+        opcMap := opcMap.insert opc (prev ++ [sName])
+  let sortedOpcs := opcMap.toArray.qsort fun (a, _) (b, _) => a < b
+
+  let mut lines : Array String := #[
+    "import RISCV.User.SailEquiv.StepEquiv",
+    "import RISCV.User.SailEquiv.AssertProved",
+    "",
+    autoHeader "Read-only kernel verification of all autogenerated Sail ↔ User equivalence theorem statements and transitive `sorry`-freedom.",
+    "",
+    "set_option linter.unusedVariables false",
+    "",
+    "namespace RV64.User.SailEquiv.CheckStatements",
+    "",
+    "open LeanRV64D.Defs",
+    "open LeanRV64D.Functions",
+    "open RV64.User",
+    "open RV64.User.SailEquiv",
+    "",
+    "/-! ## 1. Per-Instruction Leaf Execution Equivalence Statements -/",
+    ""
+  ]
+
+  let mut checkedNames : Array String := #[]
+
+  for l in leaves do
+    let mut hyps : Array String := #[]
+    if l.needsFP then
+      hyps := hyps.push "(hfp : FPAxiomsEq)"
+    if l.needsRes then
+      hyps := hyps.push "(u : State)"
+      hyps := hyps.push "(hres : ReservationAxioms u)"
+    for b in l.binders do
+      hyps := hyps.push (← renderBinderDecl b)
+    for (hn, hp) in l.extraHyps do
+      hyps := hyps.push s!"({hn} : {hp})"
+    hyps := hyps.push "(len : BitVec 64)"
+    hyps := hyps.push "(hlen : ValidInstrLen len)"
+    if !l.needsRes then
+      hyps := hyps.push "(u : State)"
+    hyps := hyps.push "(σ : SailState)"
+    hyps := hyps.push "(hrel : StateRel u σ)"
+    if let some mvStr := l.memValidStr? then
+      hyps := hyps.push s!"(hmem : {mvStr})"
+    let sig := String.intercalate " " hyps.toList
+
+    let bnames := l.binders.toList.map (·.name)
+    let hnames := l.extraHyps.toList.map (·.1)
+    let mut callArgs : List String := []
+    if l.needsFP then callArgs := callArgs ++ ["hfp"]
+    if l.needsRes then callArgs := callArgs ++ ["u", "hres"]
+    callArgs := callArgs ++ bnames ++ hnames ++ ["len", "hlen"]
+    if !l.needsRes then callArgs := callArgs ++ ["u"]
+    callArgs := callArgs ++ ["σ", "hrel"]
+    if l.memValidStr?.isSome then callArgs := callArgs ++ ["hmem"]
+    let callStr := String.intercalate " " (s!"exec_{l.ctorName}_equiv" :: callArgs)
+
+    let chkName := s!"check_exec_{l.ctorName}_equiv"
+    checkedNames := checkedNames.push chkName
+    lines := lines.push s!"theorem {chkName} {sig} :"
+    lines := lines.push s!"    ExecEquiv ({l.sailCallStr}) (exec ({l.userStr}) len u) len u σ :="
+    lines := lines.push s!"  {callStr}"
+    lines := lines.push ""
+
+  lines := lines.push "/-! ## 2. Per-Opcode 32-Bit Decode Equivalence Statements -/"
+  lines := lines.push ""
+  for (opc, _) in sortedOpcs do
+    let hx := toHex2 opc
+    let chkName := s!"check_decode32_opc_{hx}"
+    checkedNames := checkedNames.push chkName
+    lines := lines.push s!"theorem {chkName} (w : BitVec 32) (ui : Instr)"
+    lines := lines.push "    (u : State) (hplat : PlatformAxioms u) (σ : SailState) (hrel : StateRel u σ)"
+    lines := lines.push s!"    (hopc : fld w.toNat 6 0 = {hx}) (hdec : decode32 w = some ui) :"
+    lines := lines.push "    Decode32EquivAt w ui σ :="
+    lines := lines.push s!"  decode32_opc_{hx} w ui u hplat σ hrel hopc hdec"
+    lines := lines.push ""
+
+  lines := lines.push "/-! ## 3. Per-(Quadrant, Funct3) 16-Bit RVC Decode Equivalence Statements -/"
+  lines := lines.push ""
+  for (q, f3, _) in rvcList do
+    let chkName := s!"check_decode16_q{q}_f{f3}"
+    checkedNames := checkedNames.push chkName
+    lines := lines.push s!"theorem {chkName} (h : BitVec 16) (ui : Instr)"
+    lines := lines.push "    (u : State) (hplat : PlatformAxioms u) (σ : SailState) (hrel : StateRel u σ)"
+    lines := lines.push s!"    (hq : fld h.toNat 1 0 = {q}) (hf3 : fld h.toNat 15 13 = {f3})"
+    lines := lines.push "    (hdec : decode16 h = some ui) :"
+    lines := lines.push "    Decode16EquivAt h ui σ :="
+    lines := lines.push s!"  decode16_q{q}_f{f3} h ui u hplat σ hrel hq hf3 hdec"
+    lines := lines.push ""
+
+  lines := lines ++ #[
+    "/-! ## 4. Coverage, Master Routers, Fetch, and End-to-End Step Equivalence -/",
+    "",
+    "theorem check_wellFormedInstr_covered (ui : Instr) (hwf : WellFormedInstr ui) :",
+    "    ∃ si, InstrRel ui si :=",
+    "  wellFormedInstr_covered ui hwf",
+    "",
+    "theorem check_exec_equiv (hfp : FPAxiomsEq) (ui : Instr) (si : instruction) (hi : InstrRel ui si)",
+    "    (len : BitVec 64) (hlen : ValidInstrLen len)",
+    "    (u : State) (hres : ReservationAxioms u) (σ : SailState) (hrel : StateRel u σ)",
+    "    (hmem : InstrMemValid ui u) :",
+    "    ExecEquiv (execute si) (exec ui len u) len u σ :=",
+    "  exec_equiv hfp ui si hi len hlen u hres σ hrel hmem",
+    "",
+    "theorem check_decode32_equiv (w : BitVec 32) (ui : Instr)",
+    "    (u : State) (hplat : PlatformAxioms u) (σ : SailState) (hrel : StateRel u σ)",
+    "    (hdec : decode32 w = some ui) :",
+    "    Decode32EquivAt w ui σ :=",
+    "  decode32_equiv w ui u hplat σ hrel hdec",
+    "",
+    "theorem check_decode16_equiv (h : BitVec 16) (ui : Instr)",
+    "    (u : State) (hplat : PlatformAxioms u) (σ : SailState) (hrel : StateRel u σ)",
+    "    (hdec : decode16 h = some ui) :",
+    "    Decode16EquivAt h ui σ :=",
+    "  decode16_equiv h ui u hplat σ hrel hdec",
+    "",
+    "theorem check_fetch_rvc_equiv (stepNo : Nat) (u : State) (σ : SailState) (hrel : StateRel u σ)",
+    "    (hlo : (u.read16 u.pc).extractLsb' 0 2 ≠ 3#2)",
+    "    (hmem : ValidMemRange u.pc 4)",
+    "    (si : instruction) (hsd : (ext_decode_compressed (u.read16 u.pc)).run σ = .ok si σ) :",
+    "    (sailUserStep stepNo).run σ =",
+    "      (sailExec (sailExecuteWithRedirect si) 2#64).run σ :=",
+    "  fetch_rvc_equiv stepNo u σ hrel hlo hmem si hsd",
+    "",
+    "theorem check_fetch_base_equiv (stepNo : Nat) (u : State) (σ : SailState) (hrel : StateRel u σ)",
+    "    (hlo : (u.read16 u.pc).extractLsb' 0 2 = 3#2)",
+    "    (hmem : ValidMemRange u.pc 4)",
+    "    (si : instruction)",
+    "    (hsd : (ext_decode (u.read16 (u.pc + 2) ++ u.read16 u.pc)).run σ = .ok si σ) :",
+    "    (sailUserStep stepNo).run σ =",
+    "      (sailExec (sailExecuteWithRedirect si) 4#64).run σ :=",
+    "  fetch_base_equiv stepNo u σ hrel hlo hmem si hsd",
+    "",
+    "theorem check_step_equiv (hfp : FPAxiomsEq) (stepNo : Nat)",
+    "    (u : State) (hres : ReservationAxioms u) (σ : SailState) (hrel : StateRel u σ)",
+    "    (ui : Instr) (len : BitVec 64) (hfetch : RV64.User.fetch u = some (ui, len))",
+    "    (hifetch : ValidMemRange u.pc 4) (hdmem : InstrMemValid ui u) :",
+    "    ExecOutcomeRel u (RV64.User.step u) ((sailUserStep stepNo).run σ) :=",
+    "  step_equiv hfp stepNo u hres σ hrel ui len hfetch hifetch hdmem",
+    ""
+  ]
+
+  for topChk in ["check_wellFormedInstr_covered", "check_exec_equiv", "check_decode32_equiv",
+                 "check_decode16_equiv", "check_fetch_rvc_equiv", "check_fetch_base_equiv",
+                 "check_step_equiv"] do
+    checkedNames := checkedNames.push topChk
+
+  lines := lines.push "/-! ## 5. Compile-Time Transitive Axiom & `sorry`-Freedom Verification -/"
+  lines := lines.push ""
+  lines := lines.push "#assert_proved"
+  for nm in checkedNames do
+    lines := lines.push s!"  {nm}"
+  lines := lines.push ""
+  lines := lines.push "end RV64.User.SailEquiv.CheckStatements"
+  return String.intercalate "\n" lines.toList ++ "\n"
+
 /-! ## Main entrypoint -/
 
-unsafe def main : IO Unit := do
+unsafe def main (args : List String) : IO UInt32 := do
+  let verifySync    := args.contains "--verify-sync"
+  let emitRouters   := args.contains "--emit-routers" || args.contains "--emit-skeletons"
+  let emitSkeletons := args.contains "--emit-skeletons"
+
   initSearchPath (← findSysroot)
   enableInitializersExecution
   let env ← importModules
@@ -1406,33 +1675,51 @@ unsafe def main : IO Unit := do
   }
   let coreState : Core.State := { env }
 
-  let genAction : MetaM Unit := do
+  let genAction : MetaM UInt32 := do
     IO.println "Reflecting over LeanRV64D.Defs.instruction and RV64.User.Instr..."
     let (leaves, rvcList) ← discoverAll
     IO.println s!"Discovered {leaves.size} execution leaf statements and {rvcList.size} RVC (quadrant, funct3) groups."
 
     let genDir : System.FilePath := "RISCV/User/SailEquiv/Generated"
     IO.FS.createDirAll genDir
+    let checkPath := genDir / "CheckStatements.lean"
+    let checkContent ← emitCheckStatements leaves rvcList
 
-    let instrRelContent ← emitInstrRel leaves
-    IO.FS.writeFile (genDir / "InstrRel.lean") instrRelContent
-    IO.println s!"  wrote InstrRel.lean ({leaves.size} constructors + sorry-free wellFormedInstr_covered)"
+    if verifySync then
+      let existing ← if ← checkPath.pathExists then IO.FS.readFile checkPath else pure ""
+      if existing != checkContent then
+        IO.eprintln s!"ERROR: {checkPath} is out of sync with MetaM reflection! Re-run `lake env lean --run scripts/GenSailEquiv.lean`."
+        return 1
+      IO.println s!"OK: {checkPath} matches reflected statements ({leaves.size} exec leaves, {rvcList.size} RVC groups)."
+      return 0
 
-    for grp in [ExtGroup.rv64i, .m, .a, .b, .fd, .zicsr] do
-      let cnt := (leaves.filter (·.grp == grp)).size
-      let content ← emitExecGroup grp leaves
-      IO.FS.writeFile (genDir / s!"Exec{grp.moduleSuffix}.lean") content
-      IO.println s!"  wrote Exec{grp.moduleSuffix}.lean ({cnt} leaf statements)"
+    IO.FS.writeFile checkPath checkContent
+    IO.println s!"  wrote CheckStatements.lean ({leaves.size} exec + 21 decode32 + {rvcList.size} decode16 + 7 top-level checks; proof files untouched)"
 
-    IO.FS.writeFile (genDir / "ExecRouter.lean") (emitExecRouter leaves)
-    IO.println "  wrote ExecRouter.lean (sorry-free exec_equiv)"
+    if emitRouters then
+      let instrRelContent ← emitInstrRel leaves
+      IO.FS.writeFile (genDir / "InstrRel.lean") instrRelContent
+      IO.println s!"  wrote InstrRel.lean ({leaves.size} constructors + sorry-free wellFormedInstr_covered)"
 
-    let dec32Content := emitDecode32 leaves
-    IO.FS.writeFile (genDir / "Decode32.lean") dec32Content
-    IO.println "  wrote Decode32.lean (sorry-free decode32_equiv)"
+      IO.FS.writeFile (genDir / "ExecRouter.lean") (emitExecRouter leaves)
+      IO.println "  wrote ExecRouter.lean (sorry-free exec_equiv)"
 
-    let dec16Content := emitDecode16 rvcList
-    IO.FS.writeFile (genDir / "Decode16.lean") dec16Content
-    IO.println "  wrote Decode16.lean (sorry-free decode16_equiv)"
+    if emitSkeletons then
+      for grp in [ExtGroup.rv64i, .m, .a, .b, .fd, .zicsr] do
+        let cnt := (leaves.filter (·.grp == grp)).size
+        let content ← emitExecGroup grp leaves
+        IO.FS.writeFile (genDir / s!"Exec{grp.moduleSuffix}.lean") content
+        IO.println s!"  wrote Exec{grp.moduleSuffix}.lean ({cnt} leaf skeleton statements)"
 
-  let _ ← (genAction.run' {}).toIO coreCtx coreState
+      let dec32Content := emitDecode32 leaves
+      IO.FS.writeFile (genDir / "Decode32.lean") dec32Content
+      IO.println "  wrote Decode32.lean (sorry-free decode32_equiv + opcode skeletons)"
+
+      let dec16Content := emitDecode16 rvcList
+      IO.FS.writeFile (genDir / "Decode16.lean") dec16Content
+      IO.println "  wrote Decode16.lean (sorry-free decode16_equiv + RVC skeletons)"
+
+    return 0
+
+  let (rc, _) ← (genAction.run' {}).toIO coreCtx coreState
+  return rc
