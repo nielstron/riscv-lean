@@ -6,7 +6,7 @@ import RISCV.User.Env.Run
 * Fuel only bounds a run: a run that finishes with some fuel finishes the same way with more
   (`runIO_mono`), so two finished runs on the same choices agree (`runIO_done_unique`), and the
   observation of a run does not depend on the fuel that was enough for it (`observe_unique`).
-* On an input Linux accepts, the initial stack lies within the top 8 MiB below `stackTop`
+* On an input Linux accepts, the initial stack lies within the top 4 MiB below `stackTop`
   (`initialStack_sp`), so it is clear of a program loaded lower.
 -/
 
@@ -66,7 +66,7 @@ theorem foldl_ptrs_len (l : List ByteSeq) (xs : List Nat) (a : Nat) :
   | cons x l ih => simp only [List.foldl_cons, ih, List.length_append, List.length_cons]; simp; omega
 
 theorem initialStack_sp (img : Image) (wi : WorldInput) (c : Choices) (hv : wi.Valid) :
-    stackTop - 2 ^ 23 ≤ (initialStack img wi c).1 := by
+    stackTop - 2 ^ 22 ≤ (initialStack img wi c).1 ∧ (initialStack img wi c).1 ≤ stackTop := by
   obtain ⟨_, hptr, hsum⟩ := hv
   have hl : Nat.max (Nat.min (LinuxAbi._STK_LIM / 4 * 3) (stackSize / 4)) LinuxAbi.ARG_MAX = 2097152 := by
     decide

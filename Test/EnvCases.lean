@@ -1,5 +1,5 @@
 import RISCV.User.Env.Elf
-import RISCV.User.Env.Example
+import RISCV.User.Env.ExampleCat
 import Test.EnvPrograms
 
 /-!
@@ -102,6 +102,13 @@ def cases : List Case := [
     expect := some { fs := emptyTree, out := str "hi\n", err := [], fin := .exit 0 } },
   { name := "hello2", code := EnvPrograms.hello2,
     expect := some { fs := emptyTree, out := str "hi\n", err := [], fin := .exit 0 } },
+  -- the programs of `RISCV/User/Env/ExampleCat.lean`
+  { name := "cat1", code := EnvPrograms.cat1, wi := { stdin := str "copy me\nand me\n" },
+    expect := some { fs := emptyTree, out := str "copy me\nand me\n", err := [], fin := .exit 0 } },
+  { name := "cat64", code := EnvPrograms.cat64,
+    wi := { stdin := (List.range 200).map (fun i => (i % 251).toUInt8) },
+    expect := some { fs := emptyTree, out := (List.range 200).map (fun i => (i % 251).toUInt8), err := [],
+                     fin := .exit 0 } },
   { name := "c-hello", elf := some "Test/c/bin/hello.elf", fuel := 10000000,
     wi := { argv := [str "hello"] },
     expect := some { fs := emptyTree, out := str "hello from hello, argc 1\n", err := [], fin := .exit 3 } },
@@ -124,3 +131,5 @@ def cases : List Case := [
 /-- The proved programs are the assembled ones. -/
 example : Example.codeB = EnvPrograms.hello1.map (·.toBitVec) := by decide
 example : Example.codeB' = EnvPrograms.hello2.map (·.toBitVec) := by decide
+example : ExampleCat.code1 = EnvPrograms.cat1.map (·.toBitVec) := by decide
+example : ExampleCat.code64 = EnvPrograms.cat64.map (·.toBitVec) := by decide

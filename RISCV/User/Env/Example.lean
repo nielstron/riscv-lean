@@ -50,15 +50,17 @@ theorem image_mem (code : List (BitVec 8)) (hlen : code.length ≤ 2 ^ 20) (a : 
   simp [List.find?, ByteArray.get!, ByteArray.size, h]
 
 /-- On an input Linux accepts, `image code` starts in a state whose memory holds `code` at
-`base` (as a `loadCode` layer, the form `env_step` reads), with the run's memory table describing
-it. -/
+`base` (as a `loadCode` layer), with the run's memory table describing it, and whose stack pointer
+lies in the top 4 MiB of the stack. -/
 theorem runImage_eq (code : List (BitVec 8)) (hlen : code.length ≤ 2 ^ 20) (wi : WorldInput)
     (hv : wi.Valid) (c : Choices) (n : Nat) :
-    ∃ sp m M, ((State.init 0x10000 (loadCode base code m)).setX 2 sp).mem = M.read ∧
+    ∃ sp m M, stackTop - 2 ^ 22 ≤ sp.toNat ∧ sp.toNat ≤ stackTop ∧
+      ((State.init 0x10000 (loadCode base code m)).setX 2 sp).mem = M.read ∧
       runImage (image code) wi c n =
         runIO n ((State.init 0x10000 (loadCode base code m)).setX 2 sp) (initWorld (image code) wi)
           c entryChoices M := by
-  have hsp := initialStack_sp (image code) wi c hv
+  have hsp2 := initialStack_sp (image code) wi c hv
+  have hsp := hsp2.1
   let s := entryState (image code) wi c
   have hcode : s.mem = loadCode base code s.mem := by
     funext a
@@ -76,7 +78,9 @@ theorem runImage_eq (code : List (BitVec 8)) (hlen : code.length ≤ 2 ^ 20) (wi
       (BitVec.ofNat 64 (initialStack (image code) wi c).1) := by
     rw [← hcode]; rfl
   refine ⟨BitVec.ofNat 64 (initialStack (image code) wi c).1, s.mem, Mem.mk s.mem ((image code).segments.map
-      (fun (lo, bs, _) => (lo, lo + bs.size)) ++ [((s.getX 2).toNat, stackTop)]) {}, ?_, ?_⟩
+      (fun (lo, bs, _) => (lo, lo + bs.size)) ++ [((s.getX 2).toNat, stackTop)]) {}, ?_, ?_, ?_, ?_⟩
+  · rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by simp only [stackTop] at hsp2; omega)]; exact hsp
+  · rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by simp only [stackTop] at hsp2; omega)]; exact hsp2.2
   · rw [← hs]; exact (Mem.read_empty _ _).symm
   · unfold runImage; rw [← hs]
 
@@ -86,6 +90,9 @@ theorem initWorld_regions (code : List (BitVec 8)) (wi : WorldInput) :
        ⟨stackTop - stackSize, stackTop, true, true, false⟩] := rfl
 
 theorem initWorld_stdout (img : Image) (wi : WorldInput) : (initWorld img wi).isStream 1 = true := by
+  rfl
+
+theorem initWorld_stdin (img : Image) (wi : WorldInput) : (initWorld img wi).isStream 0 = true := by
   rfl
 
 /-! ## The runs -/
@@ -101,16 +108,18 @@ theorem runB (sp : BitVec 64) (m : BitVec 64 → BitVec 8) (w : World) (c : Choi
     (hM : ((State.init 0x10000 (loadCode base codeB m)).setX 2 sp).mem = M.read) :
     runIO 30 ((State.init 0x10000 (loadCode base codeB m)).setX 2 sp) w c pos M =
       .done { w with out := w.out ++ [104, 105, 10] } (.exit 0) "exit" := by
+  have hc : CodeAt M.read base codeB := by
+    rw [← hM]; simp only [State.setX_mem, State.init_mem]; exact codeAt_loadCode (by decide)
   simp only [base] at *
   -- write(1, msg, 3)
-  env_step codeB; env_step codeB; env_step codeB; env_step codeB; env_step codeB; env_step codeB
+  env_step; env_step; env_step; env_step; env_step; env_step
   rw [runIO_ecall hguard hecall (doSyscall_write_stdout ?_ ?_ hs ?_ hM)]
   rotate_left
   · regs
   · regs
   · rw [hreg]; regs; decide
   -- exit(0)
-  env_step codeB; env_step codeB; env_step codeB
+  env_step; env_step; env_step
   rw [runIO_ecall_done hguard hecall (doSyscall_exit ?_)]
   · simp [loadCode, codeB, List.range_succ]
   · regs
@@ -122,18 +131,20 @@ theorem runB' (sp : BitVec 64) (m : BitVec 64 → BitVec 8) (w : World) (c : Cho
     (hM : ((State.init 0x10000 (loadCode base codeB' m)).setX 2 sp).mem = M.read) :
     runIO 40 ((State.init 0x10000 (loadCode base codeB' m)).setX 2 sp) w c pos M =
       .done { w with out := w.out ++ [104, 105, 10] } (.exit 0) "exit" := by
+  have hc : CodeAt M.read base codeB' := by
+    rw [← hM]; simp only [State.setX_mem, State.init_mem]; exact codeAt_loadCode (by decide)
   simp only [base] at *
   -- write(1, msg, 1)
-  env_step codeB'; env_step codeB'; env_step codeB'; env_step codeB'; env_step codeB'
-  env_step codeB'
+  env_step; env_step; env_step; env_step; env_step
+  env_step
   rw [runIO_ecall hguard hecall (doSyscall_write_stdout ?_ ?_ hs ?_ hM)]
   rotate_left
   · regs
   · regs
   · rw [hreg]; regs; decide
   -- write(1, msg + 1, 2)
-  env_step codeB'; env_step codeB'; env_step codeB'; env_step codeB'; env_step codeB'
-  env_step codeB'
+  env_step; env_step; env_step; env_step; env_step
+  env_step
   rw [runIO_ecall hguard hecall (doSyscall_write_stdout ?_ ?_ ?_ ?_ hM)]
   rotate_left
   · regs
@@ -141,7 +152,7 @@ theorem runB' (sp : BitVec 64) (m : BitVec 64 → BitVec 8) (w : World) (c : Cho
   · exact hs
   · rw [hreg]; regs; decide
   -- exit(0)
-  env_step codeB'; env_step codeB'; env_step codeB'
+  env_step; env_step; env_step
   rw [runIO_ecall_done hguard hecall (doSyscall_exit ?_)]
   · simp [loadCode, codeB', List.range_succ]
   · regs
@@ -151,14 +162,14 @@ theorem runB' (sp : BitVec 64) (m : BitVec 64 → BitVec 8) (w : World) (c : Cho
 theorem B_run (wi : WorldInput) (hv : wi.Valid) (c : Choices) :
     runImage (image codeB) wi c 30 =
       .done { initWorld (image codeB) wi with out := [104, 105, 10] } (.exit 0) "exit" := by
-  obtain ⟨sp, m, M, hM, e⟩ := runImage_eq codeB (by decide) wi hv c 30
+  obtain ⟨sp, m, M, -, -, hM, e⟩ := runImage_eq codeB (by decide) wi hv c 30
   rw [e, runB sp m _ c _ M (initWorld_regions codeB wi) (initWorld_stdout _ wi) hM]
   rfl
 
 theorem B'_run (wi : WorldInput) (hv : wi.Valid) (c : Choices) :
     runImage (image codeB') wi c 40 =
       .done { initWorld (image codeB') wi with out := [104, 105, 10] } (.exit 0) "exit" := by
-  obtain ⟨sp, m, M, hM, e⟩ := runImage_eq codeB' (by decide) wi hv c 40
+  obtain ⟨sp, m, M, -, -, hM, e⟩ := runImage_eq codeB' (by decide) wi hv c 40
   rw [e, runB' sp m _ c _ M (initWorld_regions codeB' wi) (initWorld_stdout _ wi) hM]
   rfl
 

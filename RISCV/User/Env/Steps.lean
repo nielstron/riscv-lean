@@ -1,3 +1,4 @@
+import RISCV.User.Call
 import RISCV.User.Env.Frame
 
 /-!
@@ -266,5 +267,80 @@ theorem doSyscall_read_stdin {s : State} {w : World} {c : Choices} {pos : Nat} {
   rw [show BitVec.ofNat 5 (10 + 1) = 11 from rfl, show BitVec.ofNat 5 (10 + 2) = 12 from rfl,
     show BitVec.ofNat 5 (10 + 0) = 10 from rfl, hfd]
   exact read_stdin (σ := ⟨s, w, pos, M⟩) hs hc ha hr
+
+/-- A `write` to standard output in a run, with the address and the count known: the output is
+read from the memory table. -/
+theorem runIO_write_stdout {n : Nat} {s : State} {w : World} {c : Choices} {pos : Nat} {M : Mem}
+    {a : BitVec 64} {k : Nat} (hw : wild w.regions s = none) (hs : step s = .error .ecall)
+    (h : (s.getX 17).toNat = LinuxAbi.SYS_write) (hfd : ((s.getX 10).setWidth 32).toInt = 1)
+    (h11 : s.getX 11 = a) (h12 : s.getX 12 = BitVec.ofNat 64 k) (hk : k < 2 ^ 64)
+    (hstream : w.isStream 1 = true)
+    (hr : SysM.inRegions w.regions (·.r) a.toNat k = true) (hM : s.mem = M.read) :
+    runIO (n + 1) s w c pos M =
+      runIO n { s.setX 10 (BitVec.ofInt 64 k) with pc := s.pc + 4 }
+        { w with out := w.out ++ (List.range k).map fun i =>
+            (M.read (BitVec.ofNat 64 (a.toNat + i))).toNat.toUInt8 } c pos M := by
+  have hr' : SysM.inRegions w.regions (·.r) (s.getX 11).toNat (s.getX 12).toNat = true := by
+    rw [h11, h12, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hk]; exact hr
+  rw [runIO_ecall hw hs (doSyscall_write_stdout h hfd hstream hr' hM)]
+  simp only [h11, h12, hM, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hk]
+
+/-- `read(0, buf, count)` from the registers, at the end of standard input. -/
+theorem doSyscall_read_stdin_eof {s : State} {w : World} {c : Choices} {pos : Nat} {M : Mem}
+    (h : (s.getX 17).toNat = LinuxAbi.SYS_read) (hfd : ((s.getX 10).setWidth 32).toInt = 0)
+    (hs : w.isStream 0 = true) (he : w.stdin = []) :
+    ((doSyscall.run c).run).run ⟨s, w, pos, M⟩ =
+      (.ok (), ⟨{ s.setX 10 (BitVec.ofInt 64 0) with pc := s.pc + 4 }, w, pos, M⟩) := by
+  rw [doSyscall_run h]
+  rw [show (handlers LinuxAbi.SYS_read).lookup LinuxAbi.SYS_read =
+      some (do Sys.read LinuxAbi.SYS_read (← argFd 0) (← argNat 1) (← argNat 2)) from rfl]
+  show (argFd 0 >>= fun fd => argNat 1 >>= fun b => argNat 2 >>= fun k =>
+    Sys.read LinuxAbi.SYS_read fd b k) c ⟨s, w, pos, M⟩ = _
+  rw [SysM.bind_run, SysM.argFd_run]; dsimp only
+  rw [SysM.bind_run, SysM.argNat_run]; dsimp only
+  rw [SysM.bind_run, SysM.argNat_run]; dsimp only
+  rw [show BitVec.ofNat 5 (10 + 0) = 10 from rfl, hfd]
+  exact read_stdin_eof (σ := ⟨s, w, pos, M⟩) hs (.inr he)
+
+/-- A `read` from standard input in a run, with the address and the count known, before its end:
+the run goes on with some number `m` of bytes read, `0 < m ≤ count`, written to the buffer. -/
+theorem runIO_read_stdin {F : Nat} {s : State} {w : World} {c : Choices} {pos : Nat} {M : Mem}
+    {r : RunResult} {a : BitVec 64} {k : Nat} (hw : wild w.regions s = none)
+    (hs : step s = .error .ecall)
+    (h : (s.getX 17).toNat = LinuxAbi.SYS_read) (hfd : ((s.getX 10).setWidth 32).toInt = 0)
+    (h11 : s.getX 11 = a) (h12 : s.getX 12 = BitVec.ofNat 64 k) (hk0 : 0 < k) (hk : k < 2 ^ 64)
+    (h0 : w.isStream 0 = true) (ha : w.stdin ≠ [])
+    (hr : SysM.inRegions w.regions (·.w) a.toNat k = true)
+    (hmono : ∀ m ≤ k, SysM.inRegions w.regions (·.w) a.toNat k = true →
+      SysM.inRegions w.regions (·.w) a.toNat m = true)
+    (cont : ∀ (m : Nat) (s' : State), 0 < m → m ≤ k → m ≤ w.stdin.length → s'.pc = s.pc + 4 →
+      s'.getX 10 = BitVec.ofNat 64 m → (∀ q : BitVec 5, q ≠ 10 → s'.getX q = s.getX q) →
+      s'.mem = (M.writeAll a.toNat (w.stdin.take m)).read →
+      runIO F s' { w with stdin := w.stdin.drop m } c (pos + 1) (M.writeAll a.toNat (w.stdin.take m))
+        = r) :
+    runIO (F + 1) s w c pos M = r := by
+  have hkk : (s.getX 12).toNat = k := by rw [h12, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hk]
+  have hlen : 0 < w.stdin.length := List.length_pos_iff.mpr ha
+  have hmin : 0 < Nat.min k w.stdin.length := Nat.lt_min.mpr ⟨hk0, hlen⟩
+  have hm := Nat.mod_lt (c.next pos) hmin
+  have hle : c.next pos % Nat.min k w.stdin.length + 1 ≤ Nat.min k w.stdin.length := by omega
+  have hr' : SysM.inRegions w.regions (·.w) (s.getX 11).toNat
+      (c.next pos % Nat.min (s.getX 12).toNat w.stdin.length + 1) = true := by
+    rw [hkk, h11]; exact hmono _ (Nat.le_trans hle (Nat.min_le_left _ _)) hr
+  rw [runIO_ecall hw hs (doSyscall_read_stdin h hfd h0 (by omega) ha hr')]
+  simp only [hkk, h11]
+  apply cont
+  · omega
+  · exact Nat.le_trans hle (Nat.min_le_left _ _)
+  · exact Nat.le_trans hle (Nat.min_le_right _ _)
+  · rfl
+  · rw [State.getX_mk_x, State.getX_setX_self _ _ _ (by decide)]
+    apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_ofInt, BitVec.toNat_ofNat]
+    rw [Int.ofNat_mod_ofNat]
+    generalize c.next pos % Nat.min k w.stdin.length = q
+    omega
+  · intro q hq
+    rw [State.getX_mk_x, State.getX_setX_ne _ _ _ _ hq, State.getX_mk_x]
+  · simp
 
 end RV64.User.Env
