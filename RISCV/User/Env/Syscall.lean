@@ -1,0 +1,389 @@
+import RISCV.User.Env.Abi
+import RISCV.User.Env.Confine
+
+/-!
+# `doSyscall`: one `ecall`
+
+At an `ecall` the system-call number is in `a7` and the arguments in `a0`–`a5`; the kernel's
+answer goes to `a0` (a value, or `-errno`), and execution continues after the `ecall`. Everything
+is read from the machine state at that moment.
+
+* **File-system calls** become SibylFS commands (`sibyl`). RISC-V Linux has only the `*at` forms;
+  `dirfd = AT_FDCWD` is supported, any other `dirfd` is unsupported. Paths are checked by
+  `Confine.escape`, and `rmdir`/`rename` by the E1 exclusion, before the model runs.
+* **Regular-file `read`/`write`/`pread64`/`pwrite64`** use SibylFS's deterministic variants
+  (`OS_DET_*`: the result transferring the most bytes), as Linux does on regular files. The plain
+  variants also allow every shorter count, including 0; then no program that retries a write would
+  terminate on all choice streams.
+* **stdin/stdout/stderr.** SibylFS gives fds 0–2 a dummy open file description (`FID 0`). While an
+  fd below 3 still points there, it is the corresponding stream, handled here: stdin is a pipe
+  (`read` returns between 1 byte and what is asked and available, a choice), stdout and stderr
+  accumulate everything written. Other operations on the streams are unsupported.
+* **Memory:** `brk`, anonymous private `mmap`/`munmap`; `exit`/`exit_group`.
+
+Every other call, flag or argument ends the run as `unsupported`.
+-/
+
+namespace RV64.User.Env
+
+open Sibyl SysM
+open LinuxAbi (AT_FDCWD)
+
+namespace SysM
+
+def os : SysM dh_os_state := return (← world).os
+
+def setOs (os : dh_os_state) : SysM Unit := modifyWorld fun w => { w with os }
+
+def cs (p : ByteSeq) : cstring := .CS_Some p
+
+/-- fd `n` is still the standard stream `n` -/
+def isStream (fd : Nat) : SysM Bool := do
+  if fd ≥ 3 then return false
+  let pps := lookup_per_process_state (← os) pid1
+  return match fmap_lookup pps.pps_fd_table (.FD fd) with
+    | some fds => fds.fds_fid == .FID 0
+    | none => false
+
+def argInt (i : Nat) : SysM Int := return (← arg i).toInt
+def argNat (i : Nat) : SysM Nat := return (← arg i).toNat
+
+/-- an fd argument: the low 32 bits as a signed `int`; negative fds are `EBADF` in SibylFS too. -/
+def argFd (i : Nat) : SysM Int := return ((← arg i).setWidth 32).toInt
+
+/-- A path argument of an `*at` call: `dirfd` must be `AT_FDCWD`. -/
+def atPath (nr dirfdIdx pathIdx : Nat) : SysM ByteSeq := do
+  unless (← argFd dirfdIdx) = AT_FDCWD do unsupported nr "dirfd other than AT_FDCWD"
+  readCString nr (← argNat pathIdx)
+
+/-- Run a path command after the confinement check of `paths` (and E1 for `rmdir`/`rename`). -/
+def fsCmd (nr : Nat) (cmd : ty_os_command) (paths : List ByteSeq) (e1 : Bool := false) :
+    SysM (error_or_value ret_value) := do
+  let os ← os
+  for p in paths do
+    if let some why := escape os cmd p then unsupported nr why
+  if e1 then
+    let cwd := (lookup_per_process_state os pid1).pps_cwd
+    for p in paths do
+      let rn : res_name dh_dir_ref dh_file_ref := process_path os.oss_env os.oss_fs_state cwd cmd (cs p)
+      if resNameTainted os.oss_fs_state rn then unsupported nr "E1: rmdir/rename below a renamed directory"
+  sibyl nr cmd
+
+/-- Return a SibylFS result: `RV_none` is 0, `RV_num n` is `n`, errors are `-errno`. -/
+def retEv (nr : Nat) : error_or_value ret_value → SysM Unit
+  | .Value .RV_none => ret 0
+  | .Value (.RV_num n) => ret n
+  | .Value (.RV_file_perm p) => ret (dest_file_perm p).toNat
+  | .Value v => unsupported nr s!"unexpected result {repr v}"
+  | .Error e => retErr nr e
+
+def regionOfBrk (w : World) : List Region :=
+  (w.regions.filter fun r => r.lo != w.brkBase) ++
+    (if w.brkCur > w.brkBase then [⟨w.brkBase, w.brkCur, true, true, false⟩] else [])
+
+end SysM
+
+/-! ## Individual calls -/
+
+namespace Sys
+
+def read (nr : Nat) (fd : Int) (buf count : Nat) : SysM Unit := do
+  if fd ≥ 0 && (← isStream fd.toNat) then
+    if fd ≠ 0 then unsupported nr "read from stdout/stderr"
+    let w ← world
+    let avail := w.stdin.length
+    if count = 0 || avail = 0 then ret 0 else
+    let k ← choice
+    let n : Nat := Nat.succ (Nat.mod k (Nat.min count avail))
+    writeBytes buf (w.stdin.take n)
+    modifyWorld fun w => { w with stdin := w.stdin.drop n }
+    ret n
+  else
+    match ← sibyl nr (.OS_EXTENDED_CMD (.OS_DET_READ (.FD fd.toNat) count)) with
+    | .Value (.RV_bytes bs) => writeBytes buf bs; ret bs.length
+    | ev => retEv nr ev
+
+def write (nr : Nat) (fd : Int) (bs : ByteSeq) : SysM Unit := do
+  if fd ≥ 0 && (← isStream fd.toNat) then
+    match fd with
+    | 1 => modifyWorld fun w => { w with out := w.out ++ bs }; ret bs.length
+    | 2 => modifyWorld fun w => { w with err := w.err ++ bs }; ret bs.length
+    | _ => unsupported nr "write to stdin"
+  else
+    retEv nr (← sibyl nr (.OS_EXTENDED_CMD (.OS_DET_WRITE (.FD fd.toNat) bs bs.length)))
+
+def iovecs (nr iov cnt : Nat) : SysM (List (Nat × Nat)) := do
+  if cnt > LinuxAbi.UIO_MAXIOV then unsupported nr "iovcnt > UIO_MAXIOV"
+  let mut l := []
+  for i in [0:cnt] do
+    l := l ++ [(← readU64 (iov + 16 * i), ← readU64 (iov + 16 * i + 8))]
+  return l
+
+def getdents64 (nr : Nat) (fd : Int) (dirp count : Nat) : SysM Unit := do
+  if fd ≥ 0 && (← isStream fd.toNat) then unsupported nr "getdents64 on a standard stream"
+  let os ← os
+  match lookup_fid_of_fd os pid1 (.FD fd.toNat) with
+  | none => retErr nr .EBADF
+  | some (_, fid_st) =>
+  match fid_st.fids_entry with
+  | .File_ref_entry _ => retErr nr .ENOTDIR
+  | .Dir_ref_entry d =>
+  -- the directory handle behind this fd, created by the port's `create_dh` on first use
+  let dh ← match (← world).dirs.lookup fd.toNat with
+    | some dh => pure dh
+    | none =>
+      let (os', dh) := create_dh dir_heap_ops pid1 d os
+      modifyWorld fun w => { w with os := os', dirs := (fd.toNat, dh) :: w.dirs }
+      pure dh
+  let count := count % 2 ^ 32  -- `unsigned int count`
+  let mut recs : List ByteSeq := []  -- the written bytes of each record
+  let mut used := 0
+  let mut remaining := count
+  -- each record takes at least 24 bytes, so this bounds the number of records
+  for _ in [0:count / 24 + 1] do
+    let before ← world
+    match ← sibyl nr (.OS_READDIR dh) with
+    | .Value (.RV_bytes nm) =>
+      let len := direntLen nm
+      if len > remaining then
+        setWorld before  -- the entry stays for the next call
+        if recs.isEmpty then retErr nr .EINVAL; return
+        break
+      let fs := (← world).os.oss_fs_state
+      let dtype :=
+        if nm = dot || nm = dotdot then LinuxAbi.DT_DIR
+        else match dh_resolve fs d nm with
+          | some (.Dir_ref_entry _) => LinuxAbi.DT_DIR
+          | some (.File_ref_entry f) => dtypeOfKind (dhops_stat_file fs f).st_kind
+          | none => LinuxAbi.DT_UNKNOWN  -- removed during the scan
+      let ino ← choice
+      let off ← choice
+      recs := recs ++ [encodeDirent (ino + 1) (off % 2 ^ 63) dtype nm]
+      used := used + len
+      remaining := remaining - len
+    | .Value _ => break  -- RV_none: end of directory
+    | .Error e =>
+      if recs.isEmpty then retErr nr e; return
+      setWorld before
+      break
+  -- each record at its offset; the padding between records is not written
+  let mut addr := dirp
+  for r in recs do
+    writeBytes addr r
+    addr := addr + direntLen (r.drop LinuxAbi.linux_dirent64_d_name_off |>.dropLast)
+  ret used
+
+def fstat (nr : Nat) (fd : Int) (buf : Nat) : SysM Unit := do
+  if fd ≥ 0 && (← isStream fd.toNat) then unsupported nr "fstat on a standard stream"
+  let os ← os
+  match lookup_fid_of_fd os pid1 (.FD fd.toNat) with
+  | none => retErr nr .EBADF
+  | some (_, fid_st) =>
+    let fs := os.oss_fs_state
+    let st := match fid_st.fids_entry with
+      | .File_ref_entry f => dhops_stat_file fs f
+      | .Dir_ref_entry d => dhops_stat_dir fs d
+    writeBytes buf (← encodeStat nr st)
+    ret 0
+
+def pageUp (n : Nat) : Nat := (n + 4095) / 4096 * 4096
+
+def brk (nr : Nat) (addr : Nat) : SysM Unit := do
+  let w ← world
+  if addr < w.brkCur then
+    if addr < w.brkBase then ret w.brkCur  -- query (brk(0)) or invalid: the current break
+    else unsupported nr "shrinking brk"
+  else if addr > w.brkBase + w.cfg.brkLimit then ret w.brkCur
+  else
+    let w := { w with brkCur := addr }
+    setWorld { w with regions := regionOfBrk w }
+    ret addr
+
+open LinuxAbi in
+def mmap (nr : Nat) (len prot flags : Nat) (fd : Int) : SysM Unit := do
+  -- MAP_PRIVATE | MAP_ANONYMOUS, fd = -1, no hint semantics (the address is not observed)
+  unless flags = MAP_PRIVATE ||| MAP_ANONYMOUS && fd = -1 do
+    unsupported nr "mmap other than anonymous private"
+  unless prot ||| (PROT_READ ||| PROT_WRITE ||| PROT_EXEC) = PROT_READ ||| PROT_WRITE ||| PROT_EXEC do
+    unsupported nr "mmap prot"
+  if len = 0 then retErr nr .EINVAL else
+  let w ← world
+  let a := w.mmapNext
+  let n := pageUp len
+  -- fresh addresses only: memory there was never accessible, so it is still zero
+  setWorld { w with mmapNext := a + n,
+                    regions := w.regions ++ [⟨a, a + n, prot &&& PROT_READ != 0,
+                      prot &&& PROT_WRITE != 0, prot &&& PROT_EXEC != 0⟩] }
+  ret a
+
+def munmap (nr : Nat) (addr len : Nat) : SysM Unit := do
+  let w ← world
+  let hi := addr + pageUp len
+  if w.regions.any (fun r => r.lo = addr && r.hi = hi && addr ≥ w.brkBase + w.cfg.brkLimit) then
+    setWorld { w with regions := w.regions.filter fun r => !(r.lo = addr && r.hi = hi) }
+    ret 0
+  else unsupported nr "munmap of something other than a whole mmap region"
+
+end Sys
+
+open Sys LinuxAbi in
+/-- The handler of each modeled system call, by number. -/
+def handlers (nr : Nat) : List (Nat × SysM Unit) := [
+  (SYS_openat, do -- openat(dirfd, path, flags, mode)
+    let path ← atPath nr 0 1
+    let flags0 := (← argNat 2) % 2 ^ 32
+    let flags := flags0 ^^^ (flags0 &&& O_LARGEFILE)
+    unless flags ||| openFlagsModeled = openFlagsModeled do unsupported nr s!"open flags {flags}"
+    if flags &&& O_ACCMODE = O_ACCMODE then unsupported nr "access mode 3"
+    let modeArg ← argNat 3
+    let mode := if flags &&& O_CREAT ≠ 0 then some (file_perm.File_perm (modeArg % 0o10000).toUInt32) else none
+    retEv nr (← fsCmd nr (.OS_OPEN (cs path) flags.toUInt32 mode) [path])
+),
+  (SYS_close, do -- close(fd)
+    let fd ← argFd 0
+    if fd ≥ 0 then
+      if let some dh := (← world).dirs.lookup fd.toNat then
+        let _ ← sibyl nr (.OS_CLOSEDIR dh)
+        modifyWorld fun w => { w with dirs := w.dirs.filter (·.1 != fd.toNat) }
+    retEv nr (← sibyl nr (.OS_CLOSE (.FD fd.toNat)))
+),
+  (SYS_read, do
+    read nr (← argFd 0) (← argNat 1) (← argNat 2)
+),
+  (SYS_write, do
+    write nr (← argFd 0) (← readBytes (← argNat 1) (← argNat 2))
+),
+  (SYS_readv, do -- readv(fd, iov, iovcnt): one read of the total, scattered
+    let fd ← argFd 0
+    let iov ← iovecs nr (← argNat 1) (← argNat 2)
+    if fd ≥ 0 && (← isStream fd.toNat) then unsupported nr "readv on a standard stream"
+    for (b, l) in iov do checkAccess (·.w) b l
+    match ← sibyl nr (.OS_EXTENDED_CMD (.OS_DET_READ (.FD fd.toNat) (iov.foldl (· + ·.2) 0))) with
+    | .Value (.RV_bytes bs) =>
+      let mut rest := bs
+      for (b, l) in iov do
+        writeBytes b (rest.take l)
+        rest := rest.drop l
+      ret bs.length
+    | ev => retEv nr ev
+),
+  (SYS_writev, do -- writev(fd, iov, iovcnt): one write of the concatenation
+    let fd ← argFd 0
+    let iov ← iovecs nr (← argNat 1) (← argNat 2)
+    let mut bs := []
+    for (b, l) in iov do bs := bs ++ (← readBytes b l)
+    write nr fd bs
+),
+  (SYS_pread64, do -- pread64(fd, buf, count, offset)
+    let fd ← argFd 0
+    if fd ≥ 0 && (← isStream fd.toNat) then unsupported nr "pread64 on a standard stream"
+    match ← sibyl nr (.OS_EXTENDED_CMD (.OS_DET_PREAD (.FD fd.toNat) (← argNat 2) (← argInt 3))) with
+    | .Value (.RV_bytes bs) => writeBytes (← argNat 1) bs; ret bs.length
+    | ev => retEv nr ev
+),
+  (SYS_pwrite64, do -- pwrite64(fd, buf, count, offset)
+    let fd ← argFd 0
+    if fd ≥ 0 && (← isStream fd.toNat) then unsupported nr "pwrite64 on a standard stream"
+    let bs ← readBytes (← argNat 1) (← argNat 2)
+    retEv nr (← sibyl nr (.OS_EXTENDED_CMD (.OS_DET_PWRITE (.FD fd.toNat) bs bs.length (← argInt 3))))
+),
+  (SYS_lseek, do -- lseek(fd, offset, whence)
+    let fd ← argFd 0
+    if fd ≥ 0 && (← isStream fd.toNat) then unsupported nr "lseek on a standard stream"
+    if fd ≥ 0 && ((← world).dirs.lookup fd.toNat).isSome then unsupported nr "lseek on a directory being read"
+    retEv nr (← sibyl nr (.OS_LSEEK (.FD fd.toNat) (← argInt 1) ((← arg 2).setWidth 32).toInt))
+),
+  (SYS_getdents64, do
+    getdents64 nr (← argFd 0) (← argNat 1) (← argNat 2)
+),
+  (SYS_mkdirat, do -- mkdirat(dirfd, path, mode)
+    let path ← atPath nr 0 1
+    retEv nr (← fsCmd nr (.OS_MKDIR (cs path) (.File_perm ((← argNat 2) % 0o10000).toUInt32)) [path])
+),
+  (SYS_unlinkat, do -- unlinkat(dirfd, path, flags)
+    let path ← atPath nr 0 1
+    let flags ← argNat 2
+    if flags = 0 then retEv nr (← fsCmd nr (.OS_UNLINK (cs path)) [path])
+    else if flags = AT_REMOVEDIR then retEv nr (← fsCmd nr (.OS_RMDIR (cs path)) [path] (e1 := true))
+    else unsupported nr "unlinkat flags"
+),
+  (SYS_renameat2, do -- renameat2(olddirfd, oldpath, newdirfd, newpath, flags)
+    let src ← atPath nr 0 1
+    let dst ← atPath nr 2 3
+    unless (← argNat 4) = 0 do unsupported nr "renameat2 flags"
+    retEv nr (← fsCmd nr (.OS_RENAME (cs src) (cs dst)) [src, dst] (e1 := true))
+),
+  (SYS_linkat, do -- linkat(olddirfd, oldpath, newdirfd, newpath, flags)
+    let src ← atPath nr 0 1
+    let dst ← atPath nr 2 3
+    unless (← argNat 4) = 0 do unsupported nr "linkat flags"
+    retEv nr (← fsCmd nr (.OS_LINK (cs src) (cs dst)) [src, dst])
+),
+  (SYS_symlinkat, do -- symlinkat(target, newdirfd, linkpath)
+    let tgt ← readCString nr (← argNat 0)
+    let path ← atPath nr 1 2
+    retEv nr (← fsCmd nr (.OS_SYMLINK (cs tgt) (cs path)) [path])
+),
+  (SYS_readlinkat, do -- readlinkat(dirfd, path, buf, bufsiz)
+    let path ← atPath nr 0 1
+    let bufsiz := ((← arg 3).setWidth 32).toInt
+    if bufsiz ≤ 0 then retErr nr .EINVAL else
+    match ← fsCmd nr (.OS_READLINK (cs path)) [path] with
+    | .Value (.RV_bytes bs) =>
+      let bs := bs.take bufsiz.toNat
+      writeBytes (← argNat 2) bs; ret bs.length
+    | ev => retEv nr ev
+),
+  (SYS_newfstatat, do -- newfstatat(dirfd, path, statbuf, flags)
+    let path ← atPath nr 0 1
+    let flags ← argNat 3
+    let cmd ← if flags = 0 then pure (ty_os_command.OS_STAT (cs path))
+      else if flags = AT_SYMLINK_NOFOLLOW then pure (.OS_LSTAT (cs path))
+      else unsupported nr "newfstatat flags"
+    match ← fsCmd nr cmd [path] with
+    | .Value (.RV_stats st) => writeBytes (← argNat 2) (← encodeStat nr st); ret 0
+    | ev => retEv nr ev
+),
+  (SYS_fstat, do
+    fstat nr (← argFd 0) (← argNat 1)
+),
+  (SYS_truncate, do -- truncate(path, length)
+    let path ← readCString nr (← argNat 0)
+    retEv nr (← fsCmd nr (.OS_TRUNCATE (cs path) (← argInt 1)) [path])
+),
+  (SYS_chdir, do -- chdir(path)
+    let path ← readCString nr (← argNat 0)
+    retEv nr (← fsCmd nr (.OS_CHDIR (cs path)) [path])
+),
+  (SYS_fchmodat, do -- fchmodat(dirfd, path, mode)
+    let path ← atPath nr 0 1
+    retEv nr (← fsCmd nr (.OS_CHMOD (cs path) (.File_perm ((← argNat 2) % 0o10000).toUInt32)) [path])
+),
+  (SYS_umask, do -- umask(mask)
+    retEv nr (← sibyl nr (.OS_UMASK (.File_perm ((← argNat 0) % 0o1000).toUInt32)))
+),
+  (SYS_ioctl, do -- ioctl(fd, request, ...): only TIOCGWINSZ on a standard stream (a pipe: ENOTTY)
+    let fd ← argFd 0
+    if (← argNat 1) % 2 ^ 32 = TIOCGWINSZ && fd ≥ 0 && (← isStream fd.toNat) then retErr nr .ENOTTY
+    else unsupported nr "ioctl"
+),
+  (SYS_brk, do
+    brk nr (← argNat 0)
+),
+  (SYS_mmap, do
+    mmap nr (← argNat 1) (← argNat 2) (← argNat 3) (← argFd 4)
+),
+  (SYS_munmap, do
+    munmap nr (← argNat 0) (← argNat 1)
+),
+  (SYS_exit, do finish (.exit ((← argNat 0) % 256).toUInt8) "exit"),
+  (SYS_exit_group, do finish (.exit ((← argNat 0) % 256).toUInt8) "exit_group")]
+
+/-- Execute the `ecall` at `pc`. -/
+def doSyscall : SysM Unit := do
+  let nr := (← get).m.getX 17 |>.toNat
+  match (handlers nr).lookup nr with
+  | some h => h
+  | none => unsupported nr "system call not modeled"
+
+end RV64.User.Env

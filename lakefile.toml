@@ -29,3 +29,21 @@ root = "Test.DecodeTest"
 [[lean_lib]]
 name = "Examples"
 roots = ["Examples.MaxAdd", "Examples.MaxAddAuto", "Examples.UserSail.AddEcall"]
+
+[[lean_exe]]
+name = "sibylsmoke"
+root = "Test.SibylSmoke"
+
+[[lean_exe]]
+name = "envtest"
+root = "Test.EnvTest"
+needs = ["TestPrograms"]
+
+[[lean_exe]]
+name = "envdiff"
+root = "Test.EnvDiff"
+needs = ["TestPrograms"]
+
+[[lean_lib]]
+name = "TestPrograms"
+roots = ["Test.EnvPrograms", "Test.EnvCases"]

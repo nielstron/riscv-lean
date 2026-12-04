@@ -1,0 +1,123 @@
+"""Run the test cases of `envdiff cases` on Linux and print their observations as JSON.
+
+Input (stdin): the cases JSON. Output (stdout): one result per case, in the format `envdiff check`
+reads. For each case: wrap the machine code in a static riscv64 ELF (one PT_LOAD, R+X, at the
+case's base address, entry at its start), build the initial tree in a fresh directory of a tmpfs,
+run the program there under qemu-riscv64 as uid/gid 1000 with umask 022 and the case's stdin on a
+pipe, then record the tree, stdout, stderr and the exit status. Paths, names and contents are hex.
+"""
+import json, os, platform, stat, struct, subprocess, sys
+
+UID = GID = 1000
+SANDBOX = '/sandbox'
+QEMU = '/usr/bin/qemu-riscv64'
+
+
+def elf(code: bytes, base: int) -> bytes:
+    off = 0x1000
+    ehdr = struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01' + bytes(9), 2, 243, 1,
+                       base, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    phdr = struct.pack('<IIQQQQQQ', 1, 5, off, base, base, len(code), len(code), 0x1000)
+    return (ehdr + phdr).ljust(off, b'\0') + code
+
+
+def name(p):
+    return [bytes.fromhex(n) for n in p]
+
+
+def build(root, tree, links):
+    linked = {tuple(p) for g in links for p in g[1:]}
+    dirs = []
+    for e in sorted(tree, key=lambda e: len(e['path'])):
+        full = os.path.join(root, *[n.decode() for n in name(e['path'])])
+        if e['kind'] == 'dir':
+            if e['path']:
+                os.mkdir(full)
+            dirs.append((full, e['perm']))
+        elif e['kind'] == 'file':
+            if tuple(e['path']) in linked:
+                continue
+            with open(full, 'wb') as f:
+                f.write(bytes.fromhex(e['data']))
+            os.chmod(full, e['perm'])
+        else:
+            os.symlink(bytes.fromhex(e['target']), full.encode())
+        os.lchown(full, UID, GID)
+    for g in links:
+        first = os.path.join(root, *[n.decode() for n in name(g[0])])
+        for p in g[1:]:
+            os.link(first, os.path.join(root, *[n.decode() for n in name(p)]))
+    for full, perm in reversed(dirs):  # deepest first, so read-only parents come last
+        os.chmod(full, perm)
+
+
+def dump(root):
+    entries, inodes = [], {}
+
+    def walk(full, path):
+        st = os.lstat(full)
+        hexpath = [n.hex() for n in path]
+        if stat.S_ISDIR(st.st_mode):
+            entries.append({'path': hexpath, 'kind': 'dir', 'perm': stat.S_IMODE(st.st_mode)})
+            for n in sorted(os.listdir(full.encode())):
+                walk(os.path.join(full.encode(), n).decode(), path + [n])
+        elif stat.S_ISREG(st.st_mode):
+            with open(full, 'rb') as f:
+                data = f.read()
+            entries.append({'path': hexpath, 'kind': 'file', 'perm': stat.S_IMODE(st.st_mode),
+                            'data': data.hex()})
+            inodes.setdefault(st.st_ino, []).append(hexpath)
+        elif stat.S_ISLNK(st.st_mode):
+            entries.append({'path': hexpath, 'kind': 'symlink',
+                            'target': os.readlink(full.encode()).hex()})
+        else:
+            raise SystemExit(f'{full}: unexpected file type {st.st_mode:o}')
+
+    walk(root, [])
+    return entries, [g for g in inodes.values() if len(g) > 1]
+
+
+def drop():
+    os.setgroups([])
+    os.setgid(GID)
+    os.setuid(UID)
+    os.umask(0o022)
+
+
+def run(case):
+    prog = f'/progs/{case["name"]}'
+    with open(prog, 'wb') as f:
+        f.write(elf(bytes.fromhex(case['code']), case['base']))
+    os.chmod(prog, 0o755)
+    root = os.path.join(SANDBOX, case['name'])
+    os.mkdir(root)
+    os.chown(root, UID, GID)
+    build(root, case['tree'], case['links'])
+    p = subprocess.run([QEMU, prog], cwd=root, input=bytes.fromhex(case['stdin']),
+                       capture_output=True, preexec_fn=drop, timeout=120)
+    err, notes = p.stderr, []
+    if p.returncode < 0:
+        fin = {'signal': -p.returncode}
+        # qemu reports a fatal guest signal on its own stderr; that line is not the program's
+        lines = err.split(b'\n')
+        kept = [l for l in lines if not l.startswith(b'qemu: uncaught target signal')]
+        if len(kept) != len(lines):
+            notes.append('removed qemu signal message from stderr')
+        err = b'\n'.join(kept)
+    else:
+        fin = {'exit': p.returncode}
+    entries, links = dump(root)
+    return {'name': case['name'], 'tree': entries, 'links': links, 'out': p.stdout.hex(),
+            'err': err.hex(), 'fin': fin, 'notes': notes}
+
+
+def main():
+    os.makedirs('/progs', exist_ok=True)
+    cases = json.load(sys.stdin)
+    qemu = subprocess.run([QEMU, '--version'], capture_output=True, text=True).stdout.split('\n')[0]
+    fstype = [l.split()[2] for l in open('/proc/mounts') if l.split()[1] == SANDBOX]
+    print(f'# {qemu}; host kernel {platform.release()}; {SANDBOX} is {fstype}', file=sys.stderr)
+    json.dump([run(c) for c in cases], sys.stdout, indent=1)
+
+
+main()
