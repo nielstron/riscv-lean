@@ -164,8 +164,9 @@ theorem B'_run (wi : WorldInput) (hv : wi.Valid) (c : Choices) :
 
 /-- `B'` may replace `B`. -/
 theorem obligation : Obligation (image codeB) (image codeB') := by
-  refine obligation_of_fixed fun wi hv _ => ⟨_, ⟨⟨fun _ => 0⟩, 30, by rw [B_run wi hv]; rfl⟩, ?_⟩⟩
-  intro c
-  exact ⟨40, by rw [B'_run wi hv c]; rfl⟩
+  apply obligation_of_fixed
+  intro wi hv _
+  exact ⟨_, ⟨⟨fun _ => 0⟩, 30, by rw [B_run wi hv]; rfl⟩,
+    fun c => ⟨40, by rw [B'_run wi hv c]; rfl⟩⟩
 
 end RV64.User.Env.Example
