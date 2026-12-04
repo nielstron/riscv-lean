@@ -151,12 +151,13 @@ def le64 (v : Nat) : ByteSeq := (List.range 8).map fun i => (v / 2 ^ (8 * i) % 2
 
 open LinuxAbi in
 /-- The initial stack as Linux builds it (`fs/binfmt_elf.c`, `create_elf_tables`): from `sp`
-upwards `argc`, the `argv` pointers and a null pointer, an empty `envp` (a null pointer), and the
+upwards `argc`, the `argv` pointers (of `effectiveArgv`) and a null pointer, an empty `envp` (a null pointer), and the
 auxiliary vector ending with `AT_NULL`; above that, the 16 `AT_RANDOM` bytes (choices
 `0..15`) and the argument strings. Returns `sp` and the bytes from `sp` to `stackTop`. Only the
 contents are fixed, not the exact addresses, which programs cannot rely on. -/
 def initialStack (img : Image) (wi : WorldInput) (c : Choices) : Nat × ByteSeq :=
-  let strs := wi.argv.map (· ++ [0])
+  let argv := wi.effectiveArgv
+  let strs := argv.map (· ++ [0])
   let strBase := stackTop - 16 - (strs.foldl (· + ·.length) 0)
   let argvPtrs := (strs.foldl (fun (acc, a) s => (acc ++ [a], a + s.length)) ([], strBase)).1
   let rnd := (List.range entryChoices).map fun i => (c.next i % 256).toUInt8
@@ -166,7 +167,7 @@ def initialStack (img : Image) (wi : WorldInput) (c : Choices) : Nat × ByteSeq 
   let auxv := phdrAux ++ [(AT_PAGESZ, pageSize), (AT_ENTRY, img.entry),
     (AT_UID, wi.cfg.uid), (AT_EUID, wi.cfg.uid), (AT_GID, wi.cfg.gid), (AT_EGID, wi.cfg.gid),
     (AT_SECURE, 0), (AT_RANDOM, rndAddr), (AT_HWCAP, hwcap), (AT_NULL, 0)]
-  let words := [wi.argv.length] ++ argvPtrs ++ [0] ++ [0] ++ auxv.flatMap fun (k, v) => [k, v]
+  let words := [argv.length] ++ argvPtrs ++ [0] ++ [0] ++ auxv.flatMap fun (k, v) => [k, v]
   let sp := (rndAddr - 8 * words.length) / 16 * 16
   let vec := words.flatMap le64
   let bytes := vec ++ List.replicate (rndAddr - sp - vec.length) 0 ++ rnd ++
@@ -290,10 +291,10 @@ def Outcome (P : Image) (wi : WorldInput) (o : Observation) : Prop :=
 def AlwaysTerminates (P : Image) (wi : WorldInput) : Prop :=
   ∀ c, ∃ n o, Observe (runImage P wi c n) = some o
 
-/-- `B'` may replace `B`: wherever `B` always terminates, `B'` always terminates, and every
-observation of `B'` is an observation of `B`. -/
+/-- `B'` may replace `B`: on every input Linux accepts (`WorldInput.Valid`) where `B` always
+terminates, `B'` always terminates, and every observation of `B'` is an observation of `B`. -/
 def Obligation (B B' : Image) : Prop :=
-  ∀ wi, AlwaysTerminates B wi →
+  ∀ wi, wi.Valid → AlwaysTerminates B wi →
     AlwaysTerminates B' wi ∧ ∀ o, Outcome B' wi o → Outcome B wi o
 
 end RV64.User.Env

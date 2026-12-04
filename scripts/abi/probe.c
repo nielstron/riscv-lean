@@ -15,6 +15,7 @@
 #include <linux/fs.h>
 #include <linux/uio.h>
 #include <linux/limits.h>
+#include <linux/resource.h>
 #include <asm/signal.h>
 #include <linux/elf.h>
 #include <linux/auxvec.h>
@@ -72,6 +73,7 @@ void probe(void) {
   SYM(PROT_READ, PROT_READ); SYM(PROT_WRITE, PROT_WRITE); SYM(PROT_EXEC, PROT_EXEC);
   SYM(MAP_PRIVATE, MAP_PRIVATE); SYM(MAP_ANONYMOUS, MAP_ANONYMOUS); SYM(MAP_FIXED, MAP_FIXED);
   SYM(TIOCGWINSZ, TIOCGWINSZ); SYM(UIO_MAXIOV, UIO_MAXIOV); SYM(PATH_MAX, PATH_MAX);
+  SYM(ARG_MAX, ARG_MAX); SYM(_STK_LIM, _STK_LIM);
 
   /* signals */
   SYM(SIGILL, SIGILL); SYM(SIGTRAP, SIGTRAP); SYM(SIGBUS, SIGBUS); SYM(SIGSEGV, SIGSEGV);

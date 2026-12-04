@@ -38,12 +38,13 @@ def setOs (os : dh_os_state) : SysM Unit := modifyWorld fun w => { w with os }
 def cs (p : ByteSeq) : cstring := .CS_Some p
 
 /-- fd `n` is still the standard stream `n` -/
-def isStream (fd : Nat) : SysM Bool := do
-  if fd ≥ 3 then return false
-  let pps := lookup_per_process_state (← os) pid1
-  return match fmap_lookup pps.pps_fd_table (.FD fd) with
+def _root_.RV64.User.Env.World.isStream (w : World) (fd : Nat) : Bool :=
+  fd < 3 &&
+    match fmap_lookup (lookup_per_process_state w.os pid1).pps_fd_table (.FD fd) with
     | some fds => fds.fds_fid == .FID 0
     | none => false
+
+def isStream (fd : Nat) : SysM Bool := return (← world).isStream fd
 
 def argInt (i : Nat) : SysM Int := return (← arg i).toInt
 def argNat (i : Nat) : SysM Nat := return (← arg i).toNat

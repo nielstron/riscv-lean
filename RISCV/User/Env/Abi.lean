@@ -1,6 +1,6 @@
 import RISCV.User.Env.Basic
 import RISCV.User.Env.LinuxAbi
-import Std.Data.HashMap
+import Std.Data.TreeMap
 
 /-!
 # The Linux RISC-V system-call ABI
@@ -37,7 +37,7 @@ fast however long the program runs. -/
 structure Mem where
   base : BitVec 64 → BitVec 8
   baseRanges : List (Nat × Nat)
-  ov : Std.HashMap Nat UInt8 := {}
+  ov : Std.TreeMap Nat UInt8 := {}
 
 namespace Mem
 

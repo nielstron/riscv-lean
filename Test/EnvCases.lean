@@ -1,4 +1,5 @@
 import RISCV.User.Env.Elf
+import RISCV.User.Env.Example
 import Test.EnvPrograms
 
 /-!
@@ -96,6 +97,11 @@ def cases : List Case := [
   { name := "heap", code := EnvPrograms.heap,
     expect := some { fs := emptyTree, out := [0, 0, 0, 0, 0, 0, 0, 0], err := [], fin := .exit 0 } },
   -- C programs, statically linked with musl (Test/c)
+  -- the programs of `RISCV/User/Env/Example.lean`
+  { name := "hello1", code := EnvPrograms.hello1,
+    expect := some { fs := emptyTree, out := str "hi\n", err := [], fin := .exit 0 } },
+  { name := "hello2", code := EnvPrograms.hello2,
+    expect := some { fs := emptyTree, out := str "hi\n", err := [], fin := .exit 0 } },
   { name := "c-hello", elf := some "Test/c/bin/hello.elf", fuel := 10000000,
     wi := { argv := [str "hello"] },
     expect := some { fs := emptyTree, out := str "hello from hello, argc 1\n", err := [], fin := .exit 3 } },
@@ -114,3 +120,7 @@ def cases : List Case := [
     expect := some { fs := { entries := [([], .dir 0o755), (path "d", .dir 0o755)], links := [] },
                      out := [], err := [], fin := .unsupported LinuxAbi.SYS_unlinkat } }
 ]
+
+/-- The proved programs are the assembled ones. -/
+example : Example.codeB = EnvPrograms.hello1.map (·.toBitVec) := by decide
+example : Example.codeB' = EnvPrograms.hello2.map (·.toBitVec) := by decide

@@ -1,4 +1,5 @@
 import RISCV.User.Exec
+import RISCV.User.Env.LinuxAbi
 import RISCV.User.Env.Sibyl.DirHeap
 
 /-!
@@ -127,5 +128,22 @@ structure WorldInput where
   stdin : ByteSeq := []
   argv : List ByteSeq := []
   cfg : Config := {}
+
+/-- The arguments the program sees: Linux replaces an empty `argv` by one empty string
+(`fs/exec.c`, `do_execveat_common`). -/
+def WorldInput.effectiveArgv (wi : WorldInput) : List ByteSeq :=
+  if wi.argv = [] then [[]] else wi.argv
+
+/-- Arguments `execve` accepts (`fs/exec.c`), with an empty environment: no argument contains a
+NUL byte or is longer than `MAX_ARG_STRLEN` (32 pages, `linux/binfmts.h`), and the strings and
+the argument pointers fit in the limit of `bprm_stack_limits`: the larger of `ARG_MAX` and the
+smaller of `_STK_LIM / 4 * 3` and a quarter of the stack limit. Elsewhere `execve` fails with
+`E2BIG` and the program never runs. -/
+def WorldInput.Valid (wi : WorldInput) : Prop :=
+  let argv := wi.effectiveArgv
+  let limit := Nat.max (Nat.min (LinuxAbi._STK_LIM / 4 * 3) (stackSize / 4)) LinuxAbi.ARG_MAX
+  (∀ a ∈ argv, 0 ∉ a ∧ a.length + 1 ≤ 32 * pageSize) ∧
+    8 * argv.length < limit ∧
+    (argv.map (·.length + 1)).sum ≤ limit - 8 * argv.length
 
 end RV64.User.Env

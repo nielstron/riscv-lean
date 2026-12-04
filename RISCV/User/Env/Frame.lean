@@ -108,13 +108,17 @@ theorem Mem.read_empty (base : BitVec 64 → BitVec 8) (r : List (Nat × Nat)) :
 
 theorem Mem.read_write (M : Mem) (a : Nat) (v : UInt8) (b : BitVec 64) :
     (M.write a v).read b = if BitVec.ofNat 64 a = b then v.toBitVec else M.read b := by
-  have e : (a % 2 ^ 64 == b.toNat) = decide (BitVec.ofNat 64 a = b) := by
-    by_cases h : BitVec.ofNat 64 a = b
-    · subst h; simp
-    · simp [h]; intro e; apply h; apply BitVec.eq_of_toNat_eq; simp; omega
+  have e : (compare (a % 2 ^ 64) b.toNat = .eq) ↔ BitVec.ofNat 64 a = b := by
+    rw [Nat.compare_eq_eq]
+    constructor
+    · intro h; apply BitVec.eq_of_toNat_eq; simp [h]
+    · intro h; subst h; simp
   unfold Mem.write Mem.read
-  rw [Std.HashMap.get?_insert, e]
-  by_cases h : BitVec.ofNat 64 a = b <;> simp [h]
+  simp only [Std.TreeMap.get?_eq_getElem?, Std.TreeMap.getElem?_insert]
+  by_cases h : BitVec.ofNat 64 a = b
+  · simp [e.mpr h, h]
+  · have : compare (a % 2 ^ 64) b.toNat ≠ .eq := fun x => h (e.mp x)
+    simp [this, h]
 
 theorem toUInt8_toBitVec (x : BitVec 8) : x.toNat.toUInt8.toBitVec = x := by
   apply BitVec.eq_of_toNat_eq; simp [Nat.toUInt8]
