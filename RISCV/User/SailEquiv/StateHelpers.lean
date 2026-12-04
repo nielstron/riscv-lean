@@ -25,6 +25,10 @@ open RV64.User
 
 /-! ## Low-level `SailM` execution lemmas -/
 
+/-- Pre-generate `LeanRV64D.Defs.Register.enumToBitVec` in a shared ancestor module so
+downstream `bv_decide` calls in independent modules do not collide on import. -/
+private theorem _register_enumToBitVec (r : Register) : r = r := by bv_decide
+
 theorem sailM_pure_run {α : Type} (a : α) (σ : SailState) :
     (pure a : SailM α).run σ = .ok a σ := rfl
 

@@ -1,4 +1,5 @@
 import RISCV.User.SailEquiv.StateHelpers
+import RISCV.User.SailEquiv.MemHelpers
 import RISCV.User.SailEquiv.Csr
 
 /-!
