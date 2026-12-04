@@ -1,9 +1,9 @@
-import RISCV.User.SailEquiv.Generated.ExecRV64I
-import RISCV.User.SailEquiv.Generated.ExecM
-import RISCV.User.SailEquiv.Generated.ExecA
-import RISCV.User.SailEquiv.Generated.ExecB
-import RISCV.User.SailEquiv.Generated.ExecFD
-import RISCV.User.SailEquiv.Generated.ExecZicsr
+import RISCV.User.SailEquiv.ExecRV64I
+import RISCV.User.SailEquiv.ExecM
+import RISCV.User.SailEquiv.ExecA
+import RISCV.User.SailEquiv.ExecB
+import RISCV.User.SailEquiv.ExecFD
+import RISCV.User.SailEquiv.ExecZicsr
 import RISCV.User.SailEquiv.Generated.InstrRel
 
 /-!
@@ -27,6 +27,7 @@ theorem exec_equiv (hfp : FPAxiomsEq) (ui : Instr) (si : instruction) (hi : Inst
     (hmem : InstrMemValid ui u) :
     ExecEquiv (execute si) (exec ui len u) len u σ := by
   cases hi with
+  | opImm_ori_via_ZICBOP cbop rs1 imm offset => exact exec_opImm_ori_via_ZICBOP_equiv u hres cbop rs1 imm offset len hlen σ hrel
   | op_add_via_NTL_NTL_P1 => exact exec_op_add_via_NTL_NTL_P1_equiv len hlen u σ hrel
   | op_add_via_NTL_NTL_PALL => exact exec_op_add_via_NTL_NTL_PALL_equiv len hlen u σ hrel
   | op_add_via_NTL_NTL_S1 => exact exec_op_add_via_NTL_NTL_S1_equiv len hlen u σ hrel
@@ -36,7 +37,6 @@ theorem exec_equiv (hfp : FPAxiomsEq) (ui : Instr) (si : instruction) (hi : Inst
   | op_add_via_C_NTL_NTL_S1 => exact exec_op_add_via_C_NTL_NTL_S1_equiv len hlen u σ hrel
   | op_add_via_C_NTL_NTL_ALL => exact exec_op_add_via_C_NTL_NTL_ALL_equiv len hlen u σ hrel
   | fence_via_PAUSE => exact exec_fence_via_PAUSE_equiv len hlen u σ hrel
-  | opImm_ori_via_ZICBOP cbop rs1 imm off => exact exec_opImm_ori_via_ZICBOP_equiv u hres cbop rs1 imm off len hlen σ hrel
   | lui rd imm => exact exec_lui_equiv rd imm len hlen u σ hrel
   | auipc rd imm => exact exec_auipc_equiv rd imm len hlen u σ hrel
   | jal rd off hoff => exact exec_jal_equiv u hres rd off hoff len hlen σ hrel
