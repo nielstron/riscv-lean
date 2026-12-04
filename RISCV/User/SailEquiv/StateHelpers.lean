@@ -166,7 +166,7 @@ theorem xRegOf_type (i : BitVec 5) : RegisterType (xRegOf i) = BitVec 64 := by
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
 
-theorem fRegOf_type (i : BitVec 5) : RegisterType (fRegOf i) = BitVec (if (true : Bool) then 8 else 4 * 8) := by
+theorem fRegOf_type (i : BitVec 5) : RegisterType (fRegOf i) = BitVec 64 := by
   rcases bv5_cases i with
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
@@ -238,7 +238,7 @@ theorem rX_bits_setSailReg_of_not_isXReg (σ : SailState) (r : Register) (v : Re
     have := isXReg_xRegOf i; rw [← h, hnot] at this; exact Bool.noConfusion this) hr
 
 theorem rF_bits_setSailReg_of_not_isFReg (σ : SailState) (r : Register) (v : RegisterType r)
-    (hnot : isFReg r = false) (i : BitVec 5) {val : BitVec (if (true : Bool) then 8 else 4 * 8)}
+    (hnot : isFReg r = false) (i : BitVec 5) {val : BitVec 64}
     (hr : (rF_bits (.Fregidx i)).run σ = .ok val σ) :
     (rF_bits (.Fregidx i)).run (setSailReg σ r v) = .ok val (setSailReg σ r v) := by
   rw [rF_bits_eq i] at hr ⊢
