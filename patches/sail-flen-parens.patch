@@ -1,0 +1,153 @@
+diff --git a/LeanRV64D/Defs.lean b/LeanRV64D/Defs.lean
+index 41a2907b..13e7c349 100644
+--- a/LeanRV64D/Defs.lean
++++ b/LeanRV64D/Defs.lean
+@@ -144,9 +144,9 @@ abbrev ext_d_supported : Bool := true
+ 
+ abbrev flen_bytes : Int := (if ( ext_d_supported  : Bool) then 8 else 4)
+ 
+-abbrev flen : Int := (if ( true  : Bool) then 8 else 4 * 8)
++abbrev flen : Int := ((if ( true  : Bool) then 8 else 4) * 8)
+ 
+-abbrev flenbits := (BitVec (if ( true  : Bool) then 8 else 4 * 8))
++abbrev flenbits := (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
+ 
+ abbrev vlen_exp : Int := 8
+ 
+@@ -1868,38 +1868,38 @@ abbrev RegisterType : Register → Type
+   | .vr1 => (BitVec (2 ^ 8))
+   | .vr0 => (BitVec (2 ^ 8))
+   | .fcsr => (BitVec 32)
+-  | .f31 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f30 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f29 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f28 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f27 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f26 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f25 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f24 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f23 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f22 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f21 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f20 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f19 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f18 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f17 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f16 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f15 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f14 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f13 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f12 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f11 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f10 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f9 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f8 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f7 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f6 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f5 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f4 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f3 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f2 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f1 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+-  | .f0 => (BitVec (if ( true  : Bool) then 8 else 4 * 8))
++  | .f31 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f30 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f29 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f28 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f27 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f26 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f25 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f24 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f23 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f22 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f21 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f20 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f19 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f18 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f17 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f16 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f15 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f14 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f13 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f12 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f11 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f10 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f9 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f8 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f7 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f6 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f5 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f4 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f3 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f2 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f1 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
++  | .f0 => (BitVec ((if ( true  : Bool) then 8 else 4) * 8))
+   | .pmpaddr_n => (Vector (BitVec 64) 64)
+   | .pmpcfg_n => (Vector (BitVec 8) 64)
+   | .sig_seip => (BitVec 1)
+diff --git a/LeanRV64D/FdextRegs.lean b/LeanRV64D/FdextRegs.lean
+index 0f18b596..cb2e81d7 100644
+--- a/LeanRV64D/FdextRegs.lean
++++ b/LeanRV64D/FdextRegs.lean
+@@ -293,7 +293,7 @@ def encdec_freg_backwards_matches (arg_ : (BitVec 5)) : Bool :=
+   match arg_ with
+   | r => true
+ 
+-def freg_write_callback (x_0 : fregidx) (x_1 : (BitVec (if ( true  : Bool) then 8 else 4 * 8))) : Unit :=
++def freg_write_callback (x_0 : fregidx) (x_1 : (BitVec ((if ( true  : Bool) then 8 else 4) * 8))) : Unit :=
+   ()
+ 
+ def dirty_fd_context (_ : Unit) : SailM Unit := do
+@@ -309,7 +309,7 @@ def dirty_fd_context_if_present (_ : Unit) : SailM Unit := do
+   then (dirty_fd_context ())
+   else (pure ())
+ 
+-def rF (app_0 : fregno) : SailM (BitVec (if ( true  : Bool) then 8 else 4 * 8)) := do
++def rF (app_0 : fregno) : SailM (BitVec ((if ( true  : Bool) then 8 else 4) * 8)) := do
+   let .Fregno r := app_0
+   assert (hartSupports Ext_F) "extensions/FD/fdext_regs.sail:123.28-123.29"
+   let v ← (( do
+@@ -352,7 +352,7 @@ def rF (app_0 : fregno) : SailM (BitVec (if ( true  : Bool) then 8 else 4 * 8))
+         throw Error.Exit) ) : SailM fregtype )
+   (pure (fregval_from_freg v))
+ 
+-def wF (typ_0 : fregno) (in_v : (BitVec (if ( true  : Bool) then 8 else 4 * 8))) : SailM Unit := do
++def wF (typ_0 : fregno) (in_v : (BitVec ((if ( true  : Bool) then 8 else 4) * 8))) : SailM Unit := do
+   let .Fregno r : fregno := typ_0
+   assert (hartSupports Ext_F) "extensions/FD/fdext_regs.sail:164.28-164.29"
+   let v := (fregval_into_freg in_v)
+@@ -392,11 +392,11 @@ def wF (typ_0 : fregno) (in_v : (BitVec (if ( true  : Bool) then 8 else 4 * 8)))
+   let _ : Unit := (freg_write_callback (Fregidx (to_bits (l := 5) r)) in_v)
+   (dirty_fd_context ())
+ 
+-def rF_bits (app_0 : fregidx) : SailM (BitVec (if ( true  : Bool) then 8 else 4 * 8)) := do
++def rF_bits (app_0 : fregidx) : SailM (BitVec ((if ( true  : Bool) then 8 else 4) * 8)) := do
+   let .Fregidx i := app_0
+   (rF (Fregno (BitVec.toNatInt i)))
+ 
+-def wF_bits (typ_0 : fregidx) (data : (BitVec (if ( true  : Bool) then 8 else 4 * 8))) : SailM Unit := do
++def wF_bits (typ_0 : fregidx) (data : (BitVec ((if ( true  : Bool) then 8 else 4) * 8))) : SailM Unit := do
+   let .Fregidx i : fregidx := typ_0
+   (wF (Fregno (BitVec.toNatInt i)) data)
+ 
+diff --git a/LeanRV64D/FregType.lean b/LeanRV64D/FregType.lean
+index 3fbe5c54..cfada785 100644
+--- a/LeanRV64D/FregType.lean
++++ b/LeanRV64D/FregType.lean
+@@ -215,13 +215,13 @@ open AmocasOddRegisterReservedBehavior
+ 
+ def zero_freg : fregtype := (zeros (n := (8 *i 8)))
+ 
+-def FRegStr (r : (BitVec (if ( true  : Bool) then 8 else 4 * 8))) : String :=
++def FRegStr (r : (BitVec ((if ( true  : Bool) then 8 else 4) * 8))) : String :=
+   (BitVec.toFormatted r)
+ 
+-def fregval_from_freg (r : (BitVec (if ( true  : Bool) then 8 else 4 * 8))) : (BitVec (if ( true  : Bool) then 8 else 4 * 8)) :=
++def fregval_from_freg (r : (BitVec ((if ( true  : Bool) then 8 else 4) * 8))) : (BitVec ((if ( true  : Bool) then 8 else 4) * 8)) :=
+   r
+ 
+-def fregval_into_freg (v : (BitVec (if ( true  : Bool) then 8 else 4 * 8))) : (BitVec (if ( true  : Bool) then 8 else 4 * 8)) :=
++def fregval_into_freg (v : (BitVec ((if ( true  : Bool) then 8 else 4) * 8))) : (BitVec ((if ( true  : Bool) then 8 else 4) * 8)) :=
+   v
+ 
+ def undefined_f_madd_op_H (_ : Unit) : SailM f_madd_op_H := do
