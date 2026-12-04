@@ -15,6 +15,8 @@ open RV64.User
 /-- Instruction-level correspondence between decoded `RV64.User.Instr` values and Sail's
 `LeanRV64D.Defs.instruction` AST (discovered via reflection in `scripts/GenSailEquiv.lean`). -/
 inductive InstrRel : Instr → instruction → Prop where
+  | opImm_ori_via_ZICBOP (cbop : cbop_zicbop) (rs1 : Reg) (imm : BitVec 12) (offset : BitVec 12) :
+      InstrRel (Instr.opImm IOp.ori (BitVec.ofNat 5 0) rs1 imm) (instruction.ZICBOP { fst := cbop, snd := { fst := regidx.Regidx rs1, snd := offset } })
   | op_add_via_NTL_NTL_P1 :
       InstrRel (Instr.op ROp.add (BitVec.ofNat 5 0) (BitVec.ofNat 5 0) (BitVec.ofNat 5 2)) (instruction.NTL ntl_type.NTL_P1)
   | op_add_via_NTL_NTL_PALL :
@@ -33,8 +35,6 @@ inductive InstrRel : Instr → instruction → Prop where
       InstrRel (Instr.op ROp.add (BitVec.ofNat 5 0) (BitVec.ofNat 5 0) (BitVec.ofNat 5 5)) (instruction.C_NTL ntl_type.NTL_ALL)
   | fence_via_PAUSE :
       InstrRel (Instr.fence) (instruction.PAUSE Unit.unit)
-  | opImm_ori_via_ZICBOP (cbop : cbop_zicbop) (rs1 : Reg) (imm : BitVec 12) (off : BitVec 12) :
-      InstrRel (Instr.opImm IOp.ori (BitVec.ofNat 5 0) rs1 imm) (instruction.ZICBOP { fst := cbop, snd := { fst := regidx.Regidx rs1, snd := off } })
   | lui (rd : Reg) (imm : BitVec 20) :
       InstrRel (Instr.lui rd imm) (instruction.UTYPE { fst := imm, snd := { fst := regidx.Regidx rd, snd := uop.LUI } })
   | auipc (rd : Reg) (imm : BitVec 20) :
@@ -455,6 +455,20 @@ inductive InstrRel : Instr → instruction → Prop where
       InstrRel (Instr.fcvtToInt fmt signed long rd rs1 rm) (instruction.ILLEGAL raw)
   | fcvtOfInt_reserved_rm (fmt : FFmt) (signed : Bool) (long : Bool) (rd : Reg) (rs1 : Reg) (rm : BitVec 3) (raw : BitVec 32) (hrm : Or (Eq rm (BitVec.ofNat 3 5)) (Eq rm (BitVec.ofNat 3 6))) :
       InstrRel (Instr.fcvtOfInt fmt signed long rd rs1 rm) (instruction.ILLEGAL raw)
+
+/-- Target conclusion of 32-bit decode equivalence: Sail's `ext_decode w` succeeds without
+modifying `σ`, producing a Sail `instruction` related via `InstrRel` to `ui`, and `ui` satisfies
+`WellFormedInstr`. -/
+def Decode32EquivAt (w : BitVec 32) (ui : Instr) (σ : SailState) : Prop :=
+  WellFormedInstr ui ∧ ∃ si, (ext_decode w).run σ = .ok si σ ∧ InstrRel ui si
+
+/-- Target conclusion of 16-bit RVC decode equivalence: Sail's `ext_decode_compressed h`
+succeeds without modifying `σ`, and either expands via `ExecuteAs si'` with `InstrRel ui si'`
+or directly satisfies `InstrRel ui si` (for hints that execute without `ExecuteAs`). -/
+def Decode16EquivAt (h : BitVec 16) (ui : Instr) (σ : SailState) : Prop :=
+  WellFormedInstr ui ∧
+  ∃ si, (ext_decode_compressed h).run σ = .ok si σ ∧
+    ((∃ si', execute si = pure (.ExecuteAs si') ∧ InstrRel ui si') ∨ InstrRel ui si)
 
 /-- Every 3-bit rounding-mode field either encodes one of Sail's 6 valid `rounding_mode`
 constructors (`0..4`, `7`) or is one of the two reserved encodings (`5`, `6`). -/

@@ -1,6 +1,5 @@
 import RISCV.User.SailEquiv.Generated.ExecRouter
-import RISCV.User.SailEquiv.Generated.Decode32
-import RISCV.User.SailEquiv.Generated.Decode16
+import RISCV.User.SailEquiv.Generated.DecodeRouter
 import RISCV.User.SailEquiv.MemHelpers
 import RISCV.User.SailEquiv.StateHelpers
 import RISCV.User.SailEquiv.ControlHelpers

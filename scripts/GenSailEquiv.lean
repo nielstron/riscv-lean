@@ -1206,6 +1206,20 @@ def emitInstrRel (leaves : Array DiscoveredLeaf) : MetaM String := do
 
   lines := lines ++ #[
     "",
+    "/-- Target conclusion of 32-bit decode equivalence: Sail's `ext_decode w` succeeds without",
+    "modifying `σ`, producing a Sail `instruction` related via `InstrRel` to `ui`, and `ui` satisfies",
+    "`WellFormedInstr`. -/",
+    "def Decode32EquivAt (w : BitVec 32) (ui : Instr) (σ : SailState) : Prop :=",
+    "  WellFormedInstr ui ∧ ∃ si, (ext_decode w).run σ = .ok si σ ∧ InstrRel ui si",
+    "",
+    "/-- Target conclusion of 16-bit RVC decode equivalence: Sail's `ext_decode_compressed h`",
+    "succeeds without modifying `σ`, and either expands via `ExecuteAs si'` with `InstrRel ui si'`",
+    "or directly satisfies `InstrRel ui si` (for hints that execute without `ExecuteAs`). -/",
+    "def Decode16EquivAt (h : BitVec 16) (ui : Instr) (σ : SailState) : Prop :=",
+    "  WellFormedInstr ui ∧",
+    "  ∃ si, (ext_decode_compressed h).run σ = .ok si σ ∧",
+    "    ((∃ si', execute si = pure (.ExecuteAs si') ∧ InstrRel ui si') ∨ InstrRel ui si)",
+    "",
     "/-- Every 3-bit rounding-mode field either encodes one of Sail's 6 valid `rounding_mode`",
     "constructors (`0..4`, `7`) or is one of the two reserved encodings (`5`, `6`). -/",
     "theorem rm_dichotomy (rm : BitVec 3) :",
@@ -1322,7 +1336,7 @@ def emitExecGroup (grp : ExtGroup) (leaves : Array DiscoveredLeaf) : MetaM Strin
 def emitExecRouter (leaves : Array DiscoveredLeaf) : String := Id.run do
   let groups := [ExtGroup.rv64i, .m, .a, .b, .fd, .zicsr]
   let mut lines : Array String :=
-    (groups.map fun g => s!"import RISCV.User.SailEquiv.Generated.Exec{g.moduleSuffix}").toArray ++ #[
+    (groups.map fun g => s!"import RISCV.User.SailEquiv.Exec{g.moduleSuffix}").toArray ++ #[
       "import RISCV.User.SailEquiv.Generated.InstrRel",
       "",
       autoHeader "`sorry`-free master execution router dispatching `InstrRel` to all leaf statements.",
@@ -1361,10 +1375,9 @@ def emitExecRouter (leaves : Array DiscoveredLeaf) : String := Id.run do
   lines := lines.push "end RV64.User.SailEquiv"
   return String.intercalate "\n" lines.toList ++ "\n"
 
-/-! ## Generating `Decode32.lean` & `Decode16.lean` from discovered encodings -/
+/-! ## Generating `DecodeRouter.lean` & optional proof skeletons (`Decode32.lean`, `Decode16.lean`) -/
 
-def emitDecode32 (leaves : Array DiscoveredLeaf) : String := Id.run do
-  -- Collect active 7-bit opcodes directly from discovered 32-bit encodings
+def collectSortedOpcodes (leaves : Array DiscoveredLeaf) : Array (Nat × List String) := Id.run do
   let mut opcMap : Std.HashMap Nat (List String) := {}
   for l in leaves do
     if let some w := l.probeWord? then
@@ -1373,12 +1386,15 @@ def emitDecode32 (leaves : Array DiscoveredLeaf) : String := Id.run do
       let sName := l.sailCtor.getString!
       if !prev.contains sName then
         opcMap := opcMap.insert opc (prev ++ [sName])
-  let sortedOpcs := opcMap.toArray.qsort fun (a, _) (b, _) => a < b
+  return opcMap.toArray.qsort fun (a, _) (b, _) => a < b
 
+def emitDecodeRouter (leaves : Array DiscoveredLeaf) (rvcList : Array (Nat × Nat × List String)) : String := Id.run do
+  let sortedOpcs := collectSortedOpcodes leaves
   let mut lines : Array String := #[
-    "import RISCV.User.SailEquiv.Generated.InstrRel",
+    "import RISCV.User.SailEquiv.Decode32",
+    "import RISCV.User.SailEquiv.Decode16",
     "",
-    autoHeader "Per-opcode 32-bit decode equivalence statements (`decode32` ↔ Sail `ext_decode`) + `sorry`-free router.",
+    autoHeader "`sorry`-free master 32-bit and 16-bit RVC decode routers.",
     "",
     "namespace RV64.User.SailEquiv",
     "",
@@ -1386,26 +1402,6 @@ def emitDecode32 (leaves : Array DiscoveredLeaf) : String := Id.run do
     "open LeanRV64D.Functions",
     "open RV64.User",
     "",
-    "/-- Target conclusion of 32-bit decode equivalence: Sail's `ext_decode w` succeeds without",
-    "modifying `σ`, producing a Sail `instruction` related via `InstrRel` to `ui`, and `ui` satisfies",
-    "`WellFormedInstr`. -/",
-    "def Decode32EquivAt (w : BitVec 32) (ui : Instr) (σ : SailState) : Prop :=",
-    "  WellFormedInstr ui ∧ ∃ si, (ext_decode w).run σ = .ok si σ ∧ InstrRel ui si",
-    ""
-  ]
-
-  for (opc, sailCtors) in sortedOpcs do
-    let hx := toHex2 opc
-    let desc := String.intercalate ", " sailCtors
-    lines := lines.push s!"/-- Opcode `{hx}` (Sail: `{desc}`). -/"
-    lines := lines.push s!"theorem decode32_opc_{hx} (w : BitVec 32) (ui : Instr)"
-    lines := lines.push s!"    (u : State) (hplat : PlatformAxioms u) (σ : SailState) (hrel : StateRel u σ)"
-    lines := lines.push s!"    (hopc : fld w.toNat 6 0 = {hx}) (hdec : decode32 w = some ui) :"
-    lines := lines.push "    Decode32EquivAt w ui σ := by"
-    lines := lines.push "  sorry"
-    lines := lines.push ""
-
-  lines := lines ++ #[
     "/-- **Master 32-bit decode router (`sorry`-free):**",
     "Dispatches `decode32 w = some ui` across all discovered 7-bit opcodes and proves in Lean's",
     "kernel that no other 7-bit opcode can be decoded by `RV64.User.decode32`. -/",
@@ -1423,44 +1419,6 @@ def emitDecode32 (leaves : Array DiscoveredLeaf) : String := Id.run do
     "  dsimp only at hdec",
     "  split at hdec <;> simp_all",
     "",
-    "end RV64.User.SailEquiv"
-  ]
-  return String.intercalate "\n" lines.toList ++ "\n"
-
-def emitDecode16 (rvcList : Array (Nat × Nat × List String)) : String := Id.run do
-  let mut lines : Array String := #[
-    "import RISCV.User.SailEquiv.Generated.InstrRel",
-    "",
-    autoHeader "Per-(quadrant, funct3) 16-bit RV64C decode+expansion equivalence statements + `sorry`-free router.",
-    "",
-    "namespace RV64.User.SailEquiv",
-    "",
-    "open LeanRV64D.Defs",
-    "open LeanRV64D.Functions",
-    "open RV64.User",
-    "",
-    "/-- Target conclusion of 16-bit RVC decode equivalence: Sail's `ext_decode_compressed h`",
-    "succeeds without modifying `σ`, and either expands via `ExecuteAs si'` with `InstrRel ui si'`",
-    "or directly satisfies `InstrRel ui si` (for hints that execute without `ExecuteAs`). -/",
-    "def Decode16EquivAt (h : BitVec 16) (ui : Instr) (σ : SailState) : Prop :=",
-    "  WellFormedInstr ui ∧",
-    "  ∃ si, (ext_decode_compressed h).run σ = .ok si σ ∧",
-    "    ((∃ si', execute si = pure (.ExecuteAs si') ∧ InstrRel ui si') ∨ InstrRel ui si)",
-    ""
-  ]
-
-  for (q, f3, sailCtors) in rvcList do
-    let desc := String.intercalate ", " sailCtors
-    lines := lines.push s!"/-- Quadrant `{q}`, `funct3 = {f3}` (Sail: `{desc}`). -/"
-    lines := lines.push s!"theorem decode16_q{q}_f{f3} (h : BitVec 16) (ui : Instr)"
-    lines := lines.push s!"    (u : State) (hplat : PlatformAxioms u) (σ : SailState) (hrel : StateRel u σ)"
-    lines := lines.push s!"    (hq : fld h.toNat 1 0 = {q}) (hf3 : fld h.toNat 15 13 = {f3})"
-    lines := lines.push "    (hdec : decode16 h = some ui) :"
-    lines := lines.push "    Decode16EquivAt h ui σ := by"
-    lines := lines.push "  sorry"
-    lines := lines.push ""
-
-  lines := lines ++ #[
     "/-- **Master 16-bit RVC decode router (`sorry`-free):**",
     "Dispatches `decode16 h = some ui` across all discovered `(quadrant, funct3)` pairs and proves",
     "in Lean's kernel that all other `(quadrant, funct3)` pairs return `none`. -/",
@@ -1479,6 +1437,55 @@ def emitDecode16 (rvcList : Array (Nat × Nat × List String)) : String := Id.ru
     "",
     "end RV64.User.SailEquiv"
   ]
+  return String.intercalate "\n" lines.toList ++ "\n"
+
+def emitDecode32Skeleton (leaves : Array DiscoveredLeaf) : String := Id.run do
+  let sortedOpcs := collectSortedOpcodes leaves
+  let mut lines : Array String := #[
+    "import RISCV.User.SailEquiv.Generated.InstrRel",
+    "",
+    "namespace RV64.User.SailEquiv",
+    "",
+    "open LeanRV64D.Defs",
+    "open LeanRV64D.Functions",
+    "open RV64.User",
+    ""
+  ]
+  for (opc, sailCtors) in sortedOpcs do
+    let hx := toHex2 opc
+    let desc := String.intercalate ", " sailCtors
+    lines := lines.push s!"/-- Opcode `{hx}` (Sail: `{desc}`). -/"
+    lines := lines.push s!"theorem decode32_opc_{hx} (w : BitVec 32) (ui : Instr)"
+    lines := lines.push s!"    (u : State) (hplat : PlatformAxioms u) (σ : SailState) (hrel : StateRel u σ)"
+    lines := lines.push s!"    (hopc : fld w.toNat 6 0 = {hx}) (hdec : decode32 w = some ui) :"
+    lines := lines.push "    Decode32EquivAt w ui σ := by"
+    lines := lines.push "  sorry"
+    lines := lines.push ""
+  lines := lines.push "end RV64.User.SailEquiv"
+  return String.intercalate "\n" lines.toList ++ "\n"
+
+def emitDecode16Skeleton (rvcList : Array (Nat × Nat × List String)) : String := Id.run do
+  let mut lines : Array String := #[
+    "import RISCV.User.SailEquiv.Generated.InstrRel",
+    "",
+    "namespace RV64.User.SailEquiv",
+    "",
+    "open LeanRV64D.Defs",
+    "open LeanRV64D.Functions",
+    "open RV64.User",
+    ""
+  ]
+  for (q, f3, sailCtors) in rvcList do
+    let desc := String.intercalate ", " sailCtors
+    lines := lines.push s!"/-- Quadrant `{q}`, `funct3 = {f3}` (Sail: `{desc}`). -/"
+    lines := lines.push s!"theorem decode16_q{q}_f{f3} (h : BitVec 16) (ui : Instr)"
+    lines := lines.push s!"    (u : State) (hplat : PlatformAxioms u) (σ : SailState) (hrel : StateRel u σ)"
+    lines := lines.push s!"    (hq : fld h.toNat 1 0 = {q}) (hf3 : fld h.toNat 15 13 = {f3})"
+    lines := lines.push "    (hdec : decode16 h = some ui) :"
+    lines := lines.push "    Decode16EquivAt h ui σ := by"
+    lines := lines.push "  sorry"
+    lines := lines.push ""
+  lines := lines.push "end RV64.User.SailEquiv"
   return String.intercalate "\n" lines.toList ++ "\n"
 
 /-! ## Generating `CheckStatements.lean` (read-only kernel statement & axiom verifier) -/
@@ -1650,7 +1657,6 @@ def emitCheckStatements (leaves : Array DiscoveredLeaf) (rvcList : Array (Nat ×
 
 unsafe def main (args : List String) : IO UInt32 := do
   let verifySync    := args.contains "--verify-sync"
-  let emitRouters   := args.contains "--emit-routers" || args.contains "--emit-skeletons"
   let emitSkeletons := args.contains "--emit-skeletons"
 
   initSearchPath (← findSysroot)
@@ -1680,44 +1686,57 @@ unsafe def main (args : List String) : IO UInt32 := do
     let (leaves, rvcList) ← discoverAll
     IO.println s!"Discovered {leaves.size} execution leaf statements and {rvcList.size} RVC (quadrant, funct3) groups."
 
-    let genDir : System.FilePath := "RISCV/User/SailEquiv/Generated"
+    let baseDir : System.FilePath := "RISCV/User/SailEquiv"
+    let genDir  : System.FilePath := baseDir / "Generated"
     IO.FS.createDirAll genDir
-    let checkPath := genDir / "CheckStatements.lean"
-    let checkContent ← emitCheckStatements leaves rvcList
+
+    -- Every file in `RISCV/User/SailEquiv/Generated/` is 100% autogenerated!
+    let genFiles : Array (String × String) := #[
+      ("InstrRel.lean",        ← emitInstrRel leaves),
+      ("ExecRouter.lean",      emitExecRouter leaves),
+      ("DecodeRouter.lean",    emitDecodeRouter leaves rvcList),
+      ("CheckStatements.lean", ← emitCheckStatements leaves rvcList)
+    ]
 
     if verifySync then
-      let existing ← if ← checkPath.pathExists then IO.FS.readFile checkPath else pure ""
-      if existing != checkContent then
-        IO.eprintln s!"ERROR: {checkPath} is out of sync with MetaM reflection! Re-run `lake env lean --run scripts/GenSailEquiv.lean`."
+      let mut ok := true
+      for (fname, expected) in genFiles do
+        let fpath := genDir / fname
+        let existing ← if ← fpath.pathExists then IO.FS.readFile fpath else pure ""
+        if existing != expected then
+          IO.eprintln s!"ERROR: {fpath} is out of sync with MetaM reflection!"
+          ok := false
+      let dirEntries ← genDir.readDir
+      let expectedNames := genFiles.map (·.1)
+      for entry in dirEntries do
+        if entry.fileName.endsWith ".lean" && !expectedNames.contains entry.fileName then
+          IO.eprintln s!"ERROR: non-generated file found in {genDir}: {entry.fileName}"
+          ok := false
+      if !ok then
+        IO.eprintln "Re-run `lake env lean --run scripts/GenSailEquiv.lean` to synchronize `Generated/`."
         return 1
-      IO.println s!"OK: {checkPath} matches reflected statements ({leaves.size} exec leaves, {rvcList.size} RVC groups)."
+      IO.println s!"OK: all {genFiles.size} files in {genDir} match reflected statements ({leaves.size} exec leaves, {rvcList.size} RVC groups)."
       return 0
 
-    IO.FS.writeFile checkPath checkContent
-    IO.println s!"  wrote CheckStatements.lean ({leaves.size} exec + 21 decode32 + {rvcList.size} decode16 + 7 top-level checks; proof files untouched)"
-
-    if emitRouters then
-      let instrRelContent ← emitInstrRel leaves
-      IO.FS.writeFile (genDir / "InstrRel.lean") instrRelContent
-      IO.println s!"  wrote InstrRel.lean ({leaves.size} constructors + sorry-free wellFormedInstr_covered)"
-
-      IO.FS.writeFile (genDir / "ExecRouter.lean") (emitExecRouter leaves)
-      IO.println "  wrote ExecRouter.lean (sorry-free exec_equiv)"
+    for (fname, content) in genFiles do
+      IO.FS.writeFile (genDir / fname) content
+      IO.println s!"  wrote Generated/{fname}"
 
     if emitSkeletons then
       for grp in [ExtGroup.rv64i, .m, .a, .b, .fd, .zicsr] do
-        let cnt := (leaves.filter (·.grp == grp)).size
-        let content ← emitExecGroup grp leaves
-        IO.FS.writeFile (genDir / s!"Exec{grp.moduleSuffix}.lean") content
-        IO.println s!"  wrote Exec{grp.moduleSuffix}.lean ({cnt} leaf skeleton statements)"
-
-      let dec32Content := emitDecode32 leaves
-      IO.FS.writeFile (genDir / "Decode32.lean") dec32Content
-      IO.println "  wrote Decode32.lean (sorry-free decode32_equiv + opcode skeletons)"
-
-      let dec16Content := emitDecode16 rvcList
-      IO.FS.writeFile (genDir / "Decode16.lean") dec16Content
-      IO.println "  wrote Decode16.lean (sorry-free decode16_equiv + RVC skeletons)"
+        let outPath := baseDir / s!"Exec{grp.moduleSuffix}.lean"
+        if !(← outPath.pathExists) then
+          let cnt := (leaves.filter (·.grp == grp)).size
+          IO.FS.writeFile outPath (← emitExecGroup grp leaves)
+          IO.println s!"  wrote Exec{grp.moduleSuffix}.lean ({cnt} leaf skeleton statements)"
+      let dec32Path := baseDir / "Decode32.lean"
+      if !(← dec32Path.pathExists) then
+        IO.FS.writeFile dec32Path (emitDecode32Skeleton leaves)
+        IO.println "  wrote Decode32.lean (opcode skeletons)"
+      let dec16Path := baseDir / "Decode16.lean"
+      if !(← dec16Path.pathExists) then
+        IO.FS.writeFile dec16Path (emitDecode16Skeleton rvcList)
+        IO.println "  wrote Decode16.lean (RVC skeletons)"
 
     return 0
 
