@@ -1,5 +1,5 @@
 import RISCV.User.Env.Elf
-import RISCV.User.Env.ExampleCat
+import RISCV.User.Env.ExampleMem
 import Test.EnvPrograms
 
 /-!
@@ -102,6 +102,9 @@ def cases : List Case := [
     expect := some { fs := emptyTree, out := str "hi\n", err := [], fin := .exit 0 } },
   { name := "hello2", code := EnvPrograms.hello2,
     expect := some { fs := emptyTree, out := str "hi\n", err := [], fin := .exit 0 } },
+  -- the program of `RISCV/User/Env/ExampleMem.lean`
+  { name := "hello3", code := EnvPrograms.hello3,
+    expect := some { fs := emptyTree, out := str "hi\n", err := [], fin := .exit 0 } },
   -- the programs of `RISCV/User/Env/ExampleCat.lean`
   { name := "cat1", code := EnvPrograms.cat1, wi := { stdin := str "copy me\nand me\n" },
     expect := some { fs := emptyTree, out := str "copy me\nand me\n", err := [], fin := .exit 0 } },
@@ -133,3 +136,4 @@ example : Example.codeB = EnvPrograms.hello1.map (·.toBitVec) := by decide
 example : Example.codeB' = EnvPrograms.hello2.map (·.toBitVec) := by decide
 example : ExampleCat.code1 = EnvPrograms.cat1.map (·.toBitVec) := by decide
 example : ExampleCat.code64 = EnvPrograms.cat64.map (·.toBitVec) := by decide
+example : ExampleMem.codeB'' = EnvPrograms.hello3.map (·.toBitVec) := by decide

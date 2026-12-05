@@ -9,5 +9,6 @@ import RISCV.User.Env.Steps
 import RISCV.User.Env.Sym
 import RISCV.User.Env.Choice
 import RISCV.User.Env.Example
-import RISCV.User.Env.Buffer
+import RISCV.User.Env.Memory
 import RISCV.User.Env.ExampleCat
+import RISCV.User.Env.ExampleMem

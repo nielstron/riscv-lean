@@ -1,4 +1,3 @@
-import RISCV.User.Env.Buffer
 import RISCV.User.Env.Example
 
 /-!
