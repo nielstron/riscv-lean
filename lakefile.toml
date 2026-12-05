@@ -47,3 +47,7 @@ needs = ["TestPrograms"]
 [[lean_lib]]
 name = "TestPrograms"
 roots = ["Test.EnvPrograms", "Test.EnvCases"]
+
+[[lean_exe]]
+name = "sibylagree"
+root = "Test.SibylAgree"
