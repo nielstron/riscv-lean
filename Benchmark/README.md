@@ -38,10 +38,10 @@ Tasks come in three tiers, so that early, small proofs still score above zero:
 |---|---|---|
 | **1. Kernel** | a loop-free block or small leaf function | the live-out registers and touched memory are equal — the whole function is a black box with the same outputs |
 | **2. Function** | one function, in place | an ABI contract: same return values, callee-saved registers, memory effects and syscall trace, for all arguments/memory in a stated footprint |
-| **3. Program** | the whole binary | full trace equivalence: `B'` makes the same sequence of syscalls, with the same results and exit status, as `B`, on every input |
+| **3. Program** | the whole binary | observable-effect refinement: on every input (file tree, stdin, argv), every run of `B'` terminates and leaves a file tree, stdout, stderr and exit status that some run of `B` leaves |
 
-**This harness implements Tier 1.** Tiers 2 and 3 need a syscall/trace layer and an ELF loader that
-are not built yet; they are out of scope here.
+**This harness implements Tiers 1 and 3.** Tier 3 is described in "Whole-program tasks (Tier 3)"
+below; Tier 2 is not built.
 
 ## What a task and a submission are
 
@@ -80,10 +80,63 @@ return, and the two final states are indistinguishable to the caller (`SameObser
 `RISCV/User/Call.lean`: same return value `a0`, same callee-saved registers, same memory outside the
 code region).
 
+## Whole-program tasks (Tier 3)
+
+A Tier-3 task replaces a whole static riscv64 program. The model is `RISCV/User/Env`: the hart, the
+system calls of Linux (file system from a translation of SibylFS, the ABI from the Linux headers),
+the ELF loader. What it covers, what it is written from and what it lacks are in
+`docs/ENV_MODEL_STATUS.md`.
+
+**`task.json`** adds to the Tier-1 fields:
+- `kind`: `"elf"` (the baseline is a static executable, `baseline.elf`; a submission ships
+  `submission.elf`) or `"code"` (machine code loaded at `0x10000` and entered there,
+  `baseline.bin` / `submission.bin`);
+- `public_inputs`: inputs as `{name, argv, stdin | stdin_random+seed, tree}`; a tree entry is
+  `{path, kind: file|dir|symlink, perm, text | hex | random+seed | target}`;
+- `hidden`: bounds for the hidden inputs the guard generates (`max_files`, `max_bytes`,
+  `max_stdin`);
+- `timing_inputs`: the inputs the score is measured on (default: `public_inputs`);
+- `fuel`: the step bound of the model runs in the guard (not part of the obligation).
+
+**The obligation** (`harness.gen_obligation_program`) is `RV64.User.Env.Obligation baseline
+submission`, with both programs written into the file (in hex for executables). The check file
+imports `RISCV.User.Env.Task`, the library a proof may use, and for executables also checks that the
+model's loader accepts both (`Image.ofElfHex` would otherwise fall back to an empty image). A
+program may always replace itself (`Obligation.refl`), so `B' = B` is always a valid answer.
+
+**The guard** (`guard_program.py`) runs `B` and `B'` on Linux under `qemu-riscv64` (the Docker
+image of `scripts/linuxdiff`, tmpfs), each input in a fresh directory, and requires:
+1. `B` and `B'` are seen to do the same on Linux: file tree, stdout, stderr, exit status. Tasks are
+   chosen so that `B`'s observation does not depend on the OS's choices (the order of a directory
+   listing, how a read of stdin is split), so a difference is a counterexample;
+2. the model covers each of those Linux runs, of `B` and of `B'`: under some resolution of its
+   choices it makes the same system calls with the same results in the same order, and ends with
+   the same observation (`envdiff check-file`). A failure means the model the proof was checked
+   against does not describe the program on Linux.
+
+**The score** (`timing_gem5.measure_program`) runs both programs whole on gem5's O3 core in SE mode
+(`gem5/se_program.py`), on the timing inputs, start-up and exit included, and checks that their
+stdout agrees.
+
+**Tasks:**
+- `task0002`: `cksum` from sbase (suckless; MIT; commit c546c3a; `tasks/task0002/src`), built with
+  musl and `gcc -O3` (`tasks/task0002/build.sh`). Submissions: `baseline` (`B' = B`, proof
+  `Obligation.refl`) → ACCEPT, score 1.0; `optimized` (the CRC eight bytes at a time, 16 KiB
+  reads) → passes the guard, but its proof is not written (`sorry`) → REJECT; `wrong-refl` (the
+  optimized program with the baseline's proof) → REJECT (kernel); `wrong-behavior` (the length not
+  folded into the CRC) → the guard finds a counterexample.
+- `task0003`: `cat`, freestanding machine code reading one byte per call. Submission `buffered`
+  (64 bytes per call) with a full proof (`proof.lean`, the loop invariant of
+  `RISCV/User/Env/ExampleCat.lean`) → ACCEPT.
+
 ## Layout
 
 ```
-tasks/task0001/          a task: task.json + baseline.bin
+tasks/task0001/          a Tier-1 task: task.json + baseline.bin
+tasks/task0002/          a Tier-3 task: task.json + baseline.elf, its source (src/) and build.sh
+tasks/task0003/          a Tier-3 task: task.json + baseline.bin (machine code) + baseline.s
+submissions/task0002/    baseline/, optimized/, wrong-refl/, wrong-behavior/ (see Tier 3 above)
+submissions/task0003/    buffered/
 submissions/task0001/
   good/                  B' = a branch-free (Zba/Zbb) compilation  → ACCEPT
   wrong-bytes/           B' computes a different function           → REJECT (kernel check)
@@ -97,9 +150,11 @@ harness.py               shared machinery (the obligation text, the scans, task 
                          source of truth, so the generator and the checker cannot disagree
 generate.py              theorem generator: task + B' → the obligation to prove
 check.py                 submission checker: runs all the gates below, then the timing stage
-guard_spike.py           the independent Spike differential guard (gate 5); also a standalone CLI
+guard_spike.py           the independent Spike differential guard (gate 5, Tier 1); also a CLI
+guard_program.py         the Linux guard (gate 5, Tier 3); also a CLI
 timing_gem5.py           the timing stage: the speedup score in CPU cycles on gem5's O3 core
 gem5/se_timing.py        the gem5 SE-mode config run inside gem5 to measure a function's cycles
+gem5/se_program.py       the same for a whole program (Tier 3)
 run_poc.py               runs the checker over the good + wrong submissions and the guard over
                          good + wrong-behavior, asserting the expected outcomes (the self-test)
 ```
@@ -282,10 +337,14 @@ interleaved / unpredictable input stream is a documented future refinement.
 - **The score is a deterministic model estimate, not wall-clock time.** Timing uses gem5 O3 cycles
   (see "Scoring"): reproducible and microarchitectural (pipeline, branch prediction, overlap), but
   still a model of a core, not the real P550 silicon, and sensitive to the modelling choices (CPU
-  model, cache sizes, warmup). Real-hardware measurement is the final link. The guard and timing are
-  Tier-1 (leaf-function, register-level); the whole-program (syscall-trace) versions belong to Tier 3.
-- A "binary" here is a leaf function's `.text`, entered via the calling convention. Whole static
-  ELFs, stack/argv setup and the syscall-trace layer belong to Tiers 2–3 and are not built.
+  model, cache sizes, warmup). Real-hardware measurement is the final link.
+- At Tier 1 a "binary" is a leaf function's `.text`, entered via the calling convention; at Tier 3
+  it is a whole static executable.
+- **Tier 3: proofs of compiled C programs are not within reach yet.** The proved Tier-3 submission
+  is a small freestanding program (`task0003`). For a program built with musl (`task0002`) the
+  harness poses the obligation, checks the proof, guards and times, but no proof of an optimized
+  version exists: it would go through musl's start-up, stdio and exit, which no lemma covers yet.
+  See `docs/ENV_MODEL_STATUS.md`.
 - "Rebuild from clean sources" is realized by regenerating the obligation and the checker-written
   gates from `harness.py` and taking only the designated `proof.lean` from the submission; the heavy
   Sail dependency is reused from the repo's build cache rather than recompiled each run.

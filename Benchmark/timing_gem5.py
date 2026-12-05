@@ -294,23 +294,146 @@ def measure(task: harness.Task, submission: bytes, inputs: list | None = None) -
     return TimingResult(base_total, sub_total, len(rows), cpu=cpu, per_input=per_input)
 
 
+# --- whole programs (Tier 3) ----------------------------------------------------------------------
+
+GEM5_PROGRAM_CONFIG = HERE / "gem5" / "se_program.py"
+
+
+def code_elf(code: bytes, base: int = 0x10000) -> bytes:
+    """Machine code as a static executable: one PT_LOAD (R+X) at ``base``, entered at its first
+    byte (as ``scripts/linuxdiff/run.py`` runs code cases on Linux)."""
+    import struct
+    off = 0x1000
+    ehdr = struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01' + bytes(9), 2, 243, 1,
+                       base, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    phdr = struct.pack('<IIQQQQQQ', 1, 5, off, base, base, len(code), len(code), 0x1000)
+    return (ehdr + phdr).ljust(off, b'\0') + code
+
+
+def materialize(inp: dict, root: Path) -> bytes:
+    """Create the input's file tree under ``root``; return its stdin. Uses the input format of
+    ``task.json`` (see ``guard_program.to_case``)."""
+    import guard_program
+    case = guard_program.to_case("t", inp, b"", 0)
+    dirs = []
+    for e in sorted(case["tree"], key=lambda e: len(e["path"])):
+        full = root.joinpath(*[bytes.fromhex(n).decode() for n in e["path"]])
+        if e["kind"] == "dir":
+            full.mkdir(parents=True, exist_ok=True)
+            dirs.append((full, e["perm"]))
+        elif e["kind"] == "file":
+            full.write_bytes(bytes.fromhex(e["data"]))
+            full.chmod(e["perm"])
+        else:
+            full.symlink_to(bytes.fromhex(e["target"]).decode())
+    for full, perm in reversed(dirs):
+        full.chmod(perm)
+    return bytes.fromhex(case["stdin"])
+
+
+def measure_program(task: harness.Task, submission: bytes, inputs: list | None = None) -> TimingResult:
+    """Run B and B' (whole programs) on gem5 over ``inputs`` (default: the task's ``timing_inputs``,
+    else its ``public_inputs``) and total the cycles of the whole runs, start-up and exit included.
+    Each run starts in a directory holding the input's file tree, with its argv and stdin. The
+    stdout of B and B' must agree (a check that gem5 ran both to the end)."""
+    import shlex
+    rows = inputs if inputs is not None else (task.timing_inputs or task.public_inputs)
+    if not rows:
+        raise GuardError("no inputs to time over (task.json has neither timing_inputs nor public_inputs)")
+    cpu = os.environ.get("GEM5_CPU", "o3")
+    base_tmp = os.environ.get("BENCH_GEM5_TMP") or None
+    workdir = Path(tempfile.mkdtemp(prefix="bench-gem5-", dir=base_tmp))
+    try:
+        jobs = []
+        for idx, inp in enumerate(rows):
+            for tag, prog in (("B", task.baseline), ("Bp", submission)):
+                jd = workdir / f"job_{tag}_{idx}"
+                (jd / "root").mkdir(parents=True)
+                (jd / "out").mkdir()
+                (jd / "prog.elf").write_bytes(prog if task.kind == "elf" else code_elf(prog))
+                (jd / "stdin.bin").write_bytes(materialize(inp, jd / "root"))
+                jobs.append((tag, idx, jd, inp.get("argv", [])[1:]))
+
+        def command(jd_in: str, args: list[str], gem5: str, config: str) -> str:
+            return (f"cd {jd_in}/root && {gem5} --outdir={jd_in}/out {config} {jd_in}/prog.elf "
+                    f"--stdin {jd_in}/stdin.bin --stdout {jd_in}/stdout --stderr {jd_in}/stderr "
+                    f"--cpu {cpu} -- {' '.join(shlex.quote(a) for a in args)} > {jd_in}/out/run.log 2>&1")
+
+        local = os.environ.get("GEM5_BIN")
+        if local:
+            for _, _, jd, args in jobs:
+                subprocess.run(["bash", "-c", command(str(jd), args, local, str(GEM5_PROGRAM_CONFIG))])
+        else:
+            image, gem5_dir = os.environ.get("GEM5_DOCKER_IMAGE"), os.environ.get("GEM5_DIR")
+            if not image or not gem5_dir:
+                raise GuardError("gem5 is not available: set $GEM5_BIN, or $GEM5_DOCKER_IMAGE + $GEM5_DIR")
+            if not _docker_ok():
+                raise GuardError("the Docker daemon is not reachable (needed because $GEM5_BIN is unset)")
+            shutil.copy(GEM5_PROGRAM_CONFIG, workdir / "se_program.py")
+            bin_in = os.environ.get("GEM5_DOCKER_BIN", "/gem5/build/RISCV/gem5.opt")
+            lines = ["#!/bin/bash"] + [command(f"/work/{jd.name}", args, bin_in, "/work/se_program.py") + " || true"
+                                       for _, _, jd, args in jobs]
+            (workdir / "run_all.sh").write_text("\n".join(lines) + "\n")
+            r = subprocess.run(["docker", "run", "--rm", "--platform", os.environ.get("GEM5_PLATFORM", "linux/arm64"),
+                                "-u", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/work", "-w", "/work",
+                                "-v", f"{gem5_dir}:/gem5", "-v", f"{workdir}:/work",
+                                image, "bash", "/work/run_all.sh"], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise GuardError(f"gem5 Docker run failed:\n{r.stdout[-1500:]}\n{r.stderr[-1500:]}")
+
+        results, stdouts = {}, {}
+        for tag, idx, jd, _ in jobs:
+            stats = jd / "out" / "stats.txt"
+            log = jd / "out" / "run.log"
+            if not stats.exists():
+                tail = log.read_text()[-1200:] if log.exists() else "(no run.log)"
+                raise GuardError(f"gem5 produced no stats for {tag} on input #{idx}:\n{tail}")
+            m = re.search(r"GEM5_EXIT_CAUSE=(.*)", log.read_text())
+            if not m or "exiting with last active thread context" not in m.group(1):
+                raise GuardError(f"gem5 did not run {tag} to its exit on input #{idx} "
+                                 f"(cause: {m.group(1) if m else 'none'})")
+            block = stats.read_text().rsplit("Begin Simulation Statistics", 1)[-1]
+            cycles = sum(int(x) for x in _NUMCYCLES_RE.findall(block))
+            insts_m = _SIMINSTS_RE.search(block)
+            results[(tag, idx)] = (cycles, int(insts_m.group(1)) if insts_m else 0)
+            stdouts[(tag, idx)] = (jd / "stdout").read_bytes() if (jd / "stdout").exists() else b""
+        base_total = sub_total = 0
+        per_input = []
+        for idx, inp in enumerate(rows):
+            if stdouts[("B", idx)] != stdouts[("Bp", idx)]:
+                raise GuardError(f"under gem5, B and B' print different stdout on input "
+                                 f"{inp.get('name', idx)}: {stdouts[('B', idx)][:80]!r} vs "
+                                 f"{stdouts[('Bp', idx)][:80]!r}")
+            (bc, bi), (pc, pi) = results[("B", idx)], results[("Bp", idx)]
+            base_total += bc
+            sub_total += pc
+            per_input.append((inp.get("name", idx), bc, pc, bi, pi))
+    finally:
+        if not os.environ.get("BENCH_GEM5_KEEP"):
+            shutil.rmtree(workdir, ignore_errors=True)
+    return TimingResult(base_total, sub_total, len(rows), cpu=cpu, per_input=per_input)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("task_dir")
-    ap.add_argument("bprime", help="the binary B' to time against the task's baseline (.text bytes)")
+    ap.add_argument("bprime", help="the binary B' to time against the task's baseline (Tier 1: its "
+                    ".text bytes; Tier 3: the program)")
     args = ap.parse_args()
 
     task = harness.load_task(args.task_dir)
     submission = Path(args.bprime).read_bytes()
     try:
-        t = measure(task, submission)
+        t = (measure_program if task.tier == 3 else measure)(task, submission)
     except GuardError as e:
         print(f"ERROR  gem5 timing could not run: {e}")
         sys.exit(2)
 
     print(f"score = {t.speedup:.3f}x speedup of B' over B  (gem5 {t.cpu.upper()} CPU)")
     print(f"  cycles over {t.n_inputs} inputs: B {t.baseline_cycles}, B' {t.submission_cycles}")
+    for name, bc, pc, bi, pi in t.per_input:
+        print(f"    {name}: B {bc} cycles ({bi} instructions), B' {pc} cycles ({pi} instructions)")
     sys.exit(0)
 
 

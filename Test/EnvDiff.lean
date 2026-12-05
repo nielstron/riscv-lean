@@ -19,7 +19,8 @@ them can be reported as differing although the model allows it: a false alarm, n
 difference. The search is also bounded (`searchBudget` runs). A case whose
 model outcome is `unsupported` or `wildAccess` constrains nothing and is reported as not compared.
 
-Usage: `lake exe envdiff cases > cases.json`, `lake exe envdiff check linux.json`
+Usage: `lake exe envdiff cases > cases.json`, `lake exe envdiff check linux.json`;
+`lake exe envdiff check-file cases.json linux.json` takes the cases from `cases.json` instead.
 -/
 
 open Lean (Json)
@@ -97,6 +98,25 @@ def parseObservation (j : Json) : Except String Observation := do
     | _, .ok n => Finish.signal <$> parseSignal n
     | _, _ => throw "fin: neither exit nor signal"
   pure { fs := normalize { entries, links }, out := ← getHex j "out", err := ← getHex j "err", fin }
+
+/-- A case given as JSON, in the format `caseJson` writes, plus `fuel`. -/
+def parseCase (j : Json) : Except String Case := do
+  let entries ← (← j.getObjValAs? (Array Json) "tree").toList.mapM parseEntry
+  let links ← (← j.getObjValAs? (Array Json) "links").toList.mapM fun g => do
+    (← g.getArr?).toList.mapM parsePath
+  let argv ← (← j.getObjValAs? (Array Json) "argv").toList.mapM fun a => do fromHex (← a.getStr?)
+  let (code, elfData) ← match getHex j "elf" with
+    | .ok e => pure ([], some ⟨e.toArray⟩)
+    | .error _ => do
+      unless (← j.getObjValAs? Nat "base") = codeBase do throw s!"code must be loaded at {codeBase}"
+      pure (← getHex j "code", none)
+  pure { name := ← j.getObjValAs? String "name", code, elfData,
+         fuel := (j.getObjValAs? Nat "fuel").toOption.getD 100000000,
+         wi := { initTree := { entries, links }, stdin := ← getHex j "stdin", argv } }
+
+def readCases (file : String) : IO (List Case) := do
+  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile file))
+  IO.ofExcept ((← IO.ofExcept j.getArr?).toList.mapM parseCase)
 
 /-! ## Reporting differences -/
 
@@ -306,9 +326,19 @@ partial def replay (img : Image) (wi : WorldInput) (fuel : Nat) (linux : Observa
     if plainChoiceCalls.contains log[d].nr then
       if let some (_, some v) := calls[d]? then
         if v > 0 && !(assign.any (·.1 == log[d].pos)) then
-          match ← replay img wi fuel linux calls budget seen (assign ++ [(log[d].pos, (v - 1).toNat)]) d with
-          | .ok () => return .ok ()
-          | .error e => if e.1 > best.1 then best := e
+          let one := assign ++ [(log[d].pos, (v - 1).toNat)]
+          -- first try also setting every later plain choice that sits at the same index in both
+          -- logs (a loop of reads), which saves one run per read; then this one alone
+          let later := ((List.range log.size).drop (d + 1)).filterMap fun k =>
+            match log[k]?, calls[k]? with
+            | some m, some (n, some w) =>
+              if plainChoiceCalls.contains m.nr && callName m.nr == n && w > 0 &&
+                  !(assign.any (·.1 == m.pos)) then some (m.pos, (w - 1).toNat) else none
+            | _, _ => none
+          for a in (if later = [] then [one] else [one ++ later, one]) do
+            match ← replay img wi fuel linux calls budget seen a d with
+            | .ok () => return .ok ()
+            | .error e => if e.1 > best.1 then best := e
   -- menus offered before the first differing call returned (or all, if every call matched)
   let limit : Option Nat := (log[d + 1]?).map (·.picksBefore)
   let picks := w_picks r
@@ -394,6 +424,9 @@ def main (args : List String) : IO UInt32 := do
     IO.println (Json.arr (← all.toArray.mapM caseJson)).pretty
     return 0
   | ["check", file] => check all file
+  -- cases from a file instead of `EnvCases` (the benchmark's program guard writes them)
+  | ["check-file", casesFile, file] => check (← readCases casesFile) file
   | _ =>
-    IO.eprintln "usage: envdiff cases [--random SEED N] | envdiff check FILE [--random SEED N]"
+    IO.eprintln ("usage: envdiff cases [--random SEED N] | envdiff check FILE [--random SEED N]" ++
+      " | envdiff check-file CASES FILE")
     return 2

@@ -36,17 +36,20 @@ structure Case where
   name : String
   /-- machine code placed at `codeBase`, or ... -/
   code : List UInt8 := []
-  /-- ... an executable, relative to the repository root -/
+  /-- ... an executable, relative to the repository root, ... -/
   elf : Option String := none
+  /-- ... or the bytes of an executable -/
+  elfData : Option ByteArray := none
   fuel : Nat := 100000
   wi : WorldInput := {}
   /-- the observation the model must produce under every choice stream, if fixed by hand -/
   expect : Option Observation := none
 
 def Case.image (t : Case) : IO Image :=
-  match t.elf with
-  | some p => Image.loadElf p
-  | none => pure (_root_.image t.code)
+  match t.elfData, t.elf with
+  | some b, _ => IO.ofExcept (Image.ofElf b)
+  | none, some p => Image.loadElf p
+  | none, none => pure (_root_.image t.code)
 
 def Case.run (t : Case) : IO (List (Option Observation × String)) := do
   return runAll (← t.image) t.wi t.fuel

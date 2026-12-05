@@ -1,6 +1,7 @@
 """Shared helpers for the benchmark harness (theorem generator + checker).
 
-This module is the single source of truth for *what a Tier-1 task's theorem is*. Both
+This module is the single source of truth for *what a task's theorem is* (Tier 1: a leaf
+function; Tier 3: a whole program). Both
 ``generate.py`` (which writes the proof obligation for a submitter to prove) and ``check.py``
 (which regenerates the obligation canonically and verifies a submission against it) call
 ``gen_obligation`` here, so the statement the submitter sees and the statement the checker
@@ -62,11 +63,18 @@ class Task:
     tier: int
     description: str
     namespace: str
-    base: int          # load address of both binaries
-    fuel: int          # runUntil fuel the obligation (and proof) must work within
+    base: int          # load address of both binaries (Tier 1; Tier 3 machine code: 0x10000)
+    fuel: int          # Tier 1: runUntil fuel of the obligation; Tier 3: model fuel of the guard
     heartbeat_budget: int
-    baseline: bytes    # the .text of the baseline binary B
+    baseline: bytes    # Tier 1: the .text of B; Tier 3: B's executable, or its machine code
     dir: Path
+    # Tier 3: "elf" (the programs are static executables) or "code" (machine code loaded at
+    # 0x10000, entered at its first byte, as `RV64.User.Env.Example.image`)
+    kind: str = "code"
+    # Tier 3: the hidden inputs the program guard generates (see guard_program.py)
+    hidden: dict = field(default_factory=dict)
+    # Tier 3: the inputs the timing stage runs (default: public_inputs)
+    timing_inputs: list = field(default_factory=list)
     # --- Spike differential guard (post-proof) metadata ---
     # Which registers hold the leaf function's arguments (psABI names or numbers), in order.
     arg_regs: list = field(default_factory=list)
@@ -78,6 +86,11 @@ class Task:
     def base_hex(self) -> str:
         return f"0x{self.base:x}"
 
+    @property
+    def submission_file(self) -> str:
+        """The file of a submission directory that holds B'."""
+        return "submission.elf" if self.tier == 3 and self.kind == "elf" else "submission.bin"
+
 
 def load_task(task_dir: str | Path) -> Task:
     task_dir = Path(task_dir)
@@ -88,17 +101,81 @@ def load_task(task_dir: str | Path) -> Task:
         tier=meta["tier"],
         description=meta["description"],
         namespace=meta["namespace"],
-        base=int(str(meta["base"]), 0),
+        base=int(str(meta.get("base", "0x10000")), 0),
         fuel=meta["fuel"],
         heartbeat_budget=meta["heartbeat_budget"],
         baseline=baseline,
         dir=task_dir,
         arg_regs=meta.get("arg_regs", []),
         public_inputs=meta.get("public_inputs", []),
+        kind=meta.get("kind", "code"),
+        hidden=meta.get("hidden", {}),
+        timing_inputs=meta.get("timing_inputs", []),
     )
 
 
 def gen_obligation(task: Task, submission: bytes) -> str:
+    """The canonical proof obligation of ``task`` (of its tier) for the submitted binary."""
+    return gen_obligation_program(task, submission) if task.tier == 3 else gen_obligation_kernel(task, submission)
+
+
+def fmt_hex_string(bs: bytes) -> str:
+    """Format raw bytes as a Lean string literal of hex digits, 128 per line (joined by `++`)."""
+    h = bs.hex()
+    parts = [h[i:i + 128] for i in range(0, len(h), 128)] or [""]
+    return " ++\n    ".join(f'"{p}"' for p in parts)
+
+
+def gen_obligation_program(task: Task, submission: bytes) -> str:
+    """The canonical Tier-3 proof obligation for ``task`` with submitted program ``submission``.
+
+    Tier 3 (whole programs): `RV64.User.Env.Obligation baseline submission`
+    (``RISCV/User/Env/Run.lean``). On every input Linux accepts (initial file tree, stdin, argv) on
+    which every run of ``B`` terminates, however the environment resolves its choices, every run of
+    ``B'`` terminates too, and everything ``B'`` can be seen to do (file tree, stdout, stderr, exit
+    status) ``B`` can be seen to do. Like Tier 1 this is relative: no specification of the program
+    is written. Deterministic in (task metadata, baseline bytes, submission bytes).
+    """
+    ns = task.namespace
+    if task.kind == "elf":
+        progs = f"""/-- Baseline `B`: the executable the task ships (sha256 {sha256(task.baseline)}). -/
+def baselineHex : String :=
+    {fmt_hex_string(task.baseline)}
+
+def baseline : Image := Image.ofElfHex baselineHex
+
+/-- Submitted program `B'` (sha256 {sha256(submission)}). -/
+def submissionHex : String :=
+    {fmt_hex_string(submission)}
+
+def submission : Image := Image.ofElfHex submissionHex"""
+    else:
+        progs = f"""/-- Baseline `B`: machine code loaded at `0x10000` and entered there. -/
+def codeBaseline : List (BitVec 8) :=
+  {fmt_bytes(task.baseline)}
+
+def baseline : Image := Example.image codeBaseline
+
+/-- Submitted program `B'`, loaded and entered the same way. -/
+def codeSubmission : List (BitVec 8) :=
+  {fmt_bytes(submission)}
+
+def submission : Image := Example.image codeSubmission"""
+    return f"""namespace {ns}
+open RV64.User RV64.User.Env
+
+{progs}
+
+/-- **Tier-3 proof obligation.** The submission may replace the baseline: on every input Linux
+accepts where every run of the baseline terminates, every run of the submission terminates, and
+each of its observations (file tree, stdout, stderr, exit status) is one of the baseline's. -/
+def Obligation : Prop := RV64.User.Env.Obligation baseline submission
+
+end {ns}
+"""
+
+
+def gen_obligation_kernel(task: Task, submission: bytes) -> str:
     """The canonical Tier-1 proof obligation for ``task`` with submitted binary ``submission``.
 
     Tier 1 (kernels): the baseline ``B`` and the submission ``B'`` are *observationally
@@ -151,7 +228,17 @@ def gen_check_file(task: Task, submission: bytes, proof_src: str) -> str:
     axiom gates. The submitter supplies *only* ``proof_src``; the obligation and the gates are ours,
     so the statement cannot be weakened from inside the proof file."""
     ns = task.namespace
-    return f"""import RISCV.User.Symbolic
+    header = "RISCV.User.Env.Task" if task.tier == 3 else "RISCV.User.Symbolic"
+    # Tier 3 executables: the obligation states `Image.ofElfHex`, which falls back to an empty
+    # image if the bytes are not an executable the loader accepts; the checker requires the load
+    # to succeed (it looks for both "loads: ok" lines).
+    loads = ""
+    if task.tier == 3 and task.kind == "elf":
+        loads = "\n".join(
+            f'#eval match RV64.User.Env.Image.ofElf (RV64.User.Env.bytesOfHex {ns}.{p}Hex) with\n'
+            f'  | .ok _ => "{p} loads: ok" | .error e => "{p} loads: " ++ e'
+            for p in ("baseline", "submission")) + "\n"
+    return f"""import {header}
 
 -- Proof-check budget (the submitter cannot raise this: `set_option` is a banned token).
 set_option maxHeartbeats {task.heartbeat_budget}
@@ -166,7 +253,7 @@ set_option linter.unusedSimpArgs false
 -- Forces `solution` to prove *exactly* the canonical `Obligation` (no weaker statement).
 example : {ns}.Obligation := {ns}.solution
 #print axioms {ns}.solution
-"""
+{loads}"""
 
 
 _LINE_COMMENT = re.compile(r"--.*")

@@ -1,0 +1,33 @@
+{
+  "id": "task0002",
+  "tier": 3,
+  "description": "cksum from sbase (suckless, MIT, commit c546c3a): POSIX cksum of stdin or of each file argument, with the CRC computed one byte at a time from a 256-entry table. Built static with musl and gcc -O3 (build.sh). A submission may, for example, compute the CRC several bytes at a time.",
+  "namespace": "Benchmark.Task0002",
+  "kind": "elf",
+  "baseline": "baseline.elf",
+  "fuel": 400000000,
+  "heartbeat_budget": 4000000,
+  "public_inputs": [
+    {"name": "empty", "argv": ["cksum"], "stdin": ""},
+    {"name": "hello", "argv": ["cksum"], "stdin": "hello\n"},
+    {"name": "dash", "argv": ["cksum", "-"], "stdin": "from stdin\n"},
+    {"name": "files", "argv": ["cksum", "a", "missing", "b"],
+     "tree": [{"path": "a", "kind": "file", "text": "abc\n"},
+              {"path": "b", "kind": "file", "random": 1025, "seed": 1}]},
+    {"name": "unreadable", "argv": ["cksum", "w"],
+     "tree": [{"path": "w", "kind": "file", "perm": 128, "text": "secret\n"}]},
+    {"name": "directory", "argv": ["cksum", "d"],
+     "tree": [{"path": "d", "kind": "dir"}]},
+    {"name": "subdir", "argv": ["cksum", "d/x", "d/y"],
+     "tree": [{"path": "d", "kind": "dir"},
+              {"path": "d/x", "kind": "file", "random": 4096, "seed": 2},
+              {"path": "d/y", "kind": "file", "random": 9, "seed": 3}]},
+    {"name": "option", "argv": ["cksum", "-x"]}
+  ],
+  "hidden": {"max_files": 3, "max_bytes": 20000, "max_stdin": 4000},
+  "timing_inputs": [
+    {"name": "file64k", "argv": ["cksum", "f"],
+     "tree": [{"path": "f", "kind": "file", "random": 65536, "seed": 7}]},
+    {"name": "stdin16k", "argv": ["cksum"], "stdin_random": 16384, "seed": 8}
+  ]
+}

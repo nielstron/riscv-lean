@@ -1,0 +1,20 @@
+{
+  "id": "task0003",
+  "tier": 3,
+  "description": "cat: copy stdin to stdout, reading one byte per read call (freestanding RV64 machine code loaded at 0x10000, baseline.s). A submission may read more per call.",
+  "namespace": "Benchmark.Task0003",
+  "kind": "code",
+  "baseline": "baseline.bin",
+  "fuel": 10000000,
+  "heartbeat_budget": 4000000,
+  "public_inputs": [
+    {"name": "empty", "argv": ["cat"], "stdin": ""},
+    {"name": "hello", "argv": ["cat"], "stdin": "hello, world\n"},
+    {"name": "lines", "argv": ["cat", "ignored"], "stdin": "one\ntwo\nthree\n"},
+    {"name": "bytes", "argv": ["cat"], "stdin_random": 300, "seed": 1}
+  ],
+  "hidden": {"max_files": 0, "max_stdin": 2000},
+  "timing_inputs": [
+    {"name": "stdin4k", "argv": ["cat"], "stdin_random": 4096, "seed": 2}
+  ]
+}

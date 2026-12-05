@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Submission checker
 
-Verifies a submission against a task's canonical Tier-1 obligation. The checker never trusts the
+Verifies a submission against a task's canonical obligation (Tier 1: a leaf function; Tier 3: a
+whole program). The checker never trusts the
 submitter's statement or model, it regenerates the obligation from the benchmark's own sources and
 feeds only the designated proof file to Lean's kernel. It does not prove anything itself; it runs
 the kernel on whatever proof the submitter wrote.
@@ -17,7 +18,10 @@ Gates, cheap first (the kernel runs only after everything cheap passes):
                             canonical statement (so the submitter cannot weaken it)
   4. axiom allowlist      — `solution` depends only on propext / Classical.choice / Quot.sound and
                             bv_decide's checked LRAT axioms
-  5. Spike guard          — run B and B' on public + hidden inputs through an *independent* executor
+  5. guard                — Tier 3: the Linux guard (guard_program.py): B and B' run on Linux under
+                            qemu-riscv64 on public + hidden inputs and must be seen to do the same,
+                            and the model must cover each of those Linux runs.
+                            Tier 1: the Spike guard: run B and B' on public + hidden inputs through an *independent* executor
                             (Spike) and compare the caller-observable result; reject on any
                             mismatch. Runs only after the kernel + axiom gates pass. This is the one
                             gate that can catch a bug in the Lean model itself: gates 3-4 check the
@@ -43,6 +47,7 @@ import sys
 from pathlib import Path
 
 import harness
+import guard_program
 import guard_spike
 import timing_gem5
 
@@ -79,9 +84,9 @@ def check(task_dir: str, sub_dir: str) -> None:
     print(f"checking {sub} against {task.id} (tier {task.tier})")
 
     # 1. submitted binary present + hashed.
-    sub_bin = sub / "submission.bin"
+    sub_bin = sub / task.submission_file
     if not sub_bin.exists():
-        raise Reject(f"no submission.bin in {sub}")
+        raise Reject(f"no {task.submission_file} in {sub}")
     submission = sub_bin.read_bytes()
     sub_hash = harness.sha256(submission)
     ok(f"submission binary B' = sha {sub_hash[:12]} ({len(submission)} bytes)")
@@ -110,6 +115,12 @@ def check(task_dir: str, sub_dir: str) -> None:
               or "maximum recursion depth" in l or "deterministic timeout" in l]
     if c.returncode != 0 or errors:
         raise Reject("kernel rejected the proof:\n      " + "\n      ".join(errors[:12] or [out.strip()[-800:]]))
+    if task.tier == 3 and task.kind == "elf":
+        # the obligation's images are the executables as the model's loader reads them
+        for p in ("baseline", "submission"):
+            if f"{p} loads: ok" not in out:
+                raise Reject(f"the model's loader does not accept the {p} executable")
+        ok("both executables load in the model")
     ok("kernel accepted the proof, and it proves exactly the canonical Obligation")
 
     # 4. axiom allowlist.
@@ -121,26 +132,40 @@ def check(task_dir: str, sub_dir: str) -> None:
             (["<bv_decide LRAT>"] if any(harness.ALLOWED_AXIOM_RE.search(a) for a in axioms) else [])
     ok(f"axiom allowlist ({', '.join(shown) or 'none'})")
 
-    # 5. independent Spike differential guard — the proof is checked against RISCV/User, so it
-    #    cannot catch a bug *in* RISCV/User; Spike can. Runs only now that the proof has passed.
-    info(f"running Spike differential guard (public + hidden fuzzed inputs) ...")
-    g = guard_spike.guard(task, submission)
-    if g.status == "mismatch":
-        raise Reject(
-            f"Spike differential guard: B' is observably different from B — the proof passed but an "
-            f"independent executor disagrees, which indicates a bug in the Lean model the proof is "
-            f"checked against."
-            f"\n      {g.detail}\n      counterexample input: {g.counterexample}"
-            f"\n      (hidden-fuzz seed {g.seed})")
-    ok(f"Spike differential guard ({g.n_inputs} inputs: {g.n_public} public + {g.n_hidden} "
-       f"hidden, seed {g.seed}) — B' observationally identical to B")
+    if task.tier == 3:
+        # 5. the Linux guard: B' does what B does on Linux, and the model covers those runs.
+        info("running the Linux guard (public + hidden inputs, qemu-riscv64, model replay) ...")
+        g = guard_program.guard(task, submission)
+        if g.status == "mismatch":
+            raise Reject(f"Linux guard: B' is observably different from B on Linux — the proof passed, "
+                         f"so the model the proof is checked against is wrong for this program.\n"
+                         f"      {g.detail}\n      counterexample input: {g.counterexample}\n"
+                         f"      (hidden-input seed {g.seed})")
+        if g.status == "model":
+            raise Reject(f"Linux guard: {g.detail}\n      (hidden-input seed {g.seed})")
+        ok(f"Linux guard ({g.n_inputs} inputs: {g.n_public} public + {g.n_hidden} hidden, seed "
+           f"{g.seed}) — B' seen to do what B does on Linux, and the model covers every run")
+    else:
+        # 5. independent Spike differential guard — the proof is checked against RISCV/User, so it
+        #    cannot catch a bug *in* RISCV/User; Spike can. Runs only now that the proof has passed.
+        info(f"running Spike differential guard (public + hidden fuzzed inputs) ...")
+        g = guard_spike.guard(task, submission)
+        if g.status == "mismatch":
+            raise Reject(
+                f"Spike differential guard: B' is observably different from B — the proof passed but an "
+                f"independent executor disagrees, which indicates a bug in the Lean model the proof is "
+                f"checked against."
+                f"\n      {g.detail}\n      counterexample input: {g.counterexample}"
+                f"\n      (hidden-fuzz seed {g.seed})")
+        ok(f"Spike differential guard ({g.n_inputs} inputs: {g.n_public} public + {g.n_hidden} "
+           f"hidden, seed {g.seed}) — B' observationally identical to B")
 
     # timing stage — runs only after ACCEPT; measures the score, never rejects. A missing gem5 does
     # not fail the ACCEPT (all five gates already passed); the score is just reported unavailable.
     info("timing B and B' on gem5 (cycle count, O3 core) ...")
     print(f"\n\033[32mACCEPT\033[0m  {sub}  (B' = {sub_hash})")
     try:
-        t = timing_gem5.measure(task, submission)
+        t = (timing_gem5.measure_program if task.tier == 3 else timing_gem5.measure)(task, submission)
         print(f"  score = {t.speedup:.3f}× speedup of B' over B  "
               f"(gem5 {t.cpu.upper()} cycles over {t.n_inputs} inputs: B {t.baseline_cycles}, "
               f"B' {t.submission_cycles})")
@@ -158,8 +183,8 @@ def main() -> None:
     except Reject as e:
         print(f"\n\033[31mREJECT\033[0m  {args.submission_dir}\n  {e}")
         sys.exit(1)
-    except guard_spike.GuardError as e:
-        print(f"\n\033[31mERROR\033[0m  {args.submission_dir}\n  Spike guard tooling error: {e}")
+    except (guard_spike.GuardError, guard_program.GuardError) as e:
+        print(f"\n\033[31mERROR\033[0m  {args.submission_dir}\n  guard tooling error: {e}")
         sys.exit(2)
 
 
