@@ -339,9 +339,15 @@ instance {κ ν} [Repr κ] [Repr ν] : Repr (Fmap κ ν) := ⟨fun m n => reprPr
 deriving instance Repr for dh_dir, dh_file, dir_heap_state_fs, dir_heap_state_config,
   dir_heap_state, per_process_state
 
-/-- the state without its environment (functions) -/
+/-- The state as SibylFS's printer shows it, which is what `agree` counts: without the
+environment (functions), and without the fields the specification marks `sexp_opaque`
+(`pps_fd_table`, `pps_dh_table`, `oss_group_table`, `fids_oflags`). States that differ only there
+are told apart later, by the results of the calls that read them. -/
 def stateKey (s : dh_os_state) : String :=
-  (repr (s.oss_pid_table, s.oss_fid_table, s.oss_group_table, s.oss_fs_state)).pretty 100000
+  let pids := s.oss_pid_table.bindings.map fun (p, pps) =>
+    (p, { pps with pps_fd_table := fmap_empty (), pps_dh_table := fmap_empty () })
+  let fids := s.oss_fid_table.bindings.map fun (f, st) => (f, { st with fids_oflags := [] })
+  (repr (pids, fids, s.oss_fs_state)).pretty 100000
 
 def distinctCount (l : List dh_os_state) : Nat :=
   (l.foldl (fun (m : Std.HashSet String) s => m.insert (stateKey s)) {}).size
