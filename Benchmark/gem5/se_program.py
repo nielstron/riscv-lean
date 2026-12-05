@@ -11,7 +11,9 @@ instruction to the exit system call: start-up and exit are part of the program.
 Invoked by gem5, not run directly:
 
     gem5.opt --outdir=<out> se_program.py <binary.elf> --stdin <file> --stdout <file>
-             --stderr <file> [--cpu o3|minor|timing] [--clk 1GHz] -- [arg ...]
+             --stderr <file> [--cpu o3|minor|timing] [--clk 1GHz] [--arg=ARG ...]
+
+Each `--arg=ARG` is one argument of the program, after its name.
 """
 import argparse
 from pathlib import Path
@@ -42,7 +44,7 @@ def main() -> None:
     ap.add_argument("--cpu", default="o3", choices=list(CPUS))
     ap.add_argument("--clk", default="1GHz")
     ap.add_argument("--max-ticks", type=int, default=10**13)
-    ap.add_argument("args", nargs="*")
+    ap.add_argument("--arg", action="append", default=[], dest="args")
     args = ap.parse_args()
 
     cpu_cls = CPUS[args.cpu]

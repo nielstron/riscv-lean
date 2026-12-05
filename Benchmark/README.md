@@ -116,7 +116,11 @@ image of `scripts/linuxdiff`, tmpfs), each input in a fresh directory, and requi
 
 **The score** (`timing_gem5.measure_program`) runs both programs whole on gem5's O3 core in SE mode
 (`gem5/se_program.py`), on the timing inputs, start-up and exit included, and checks that their
-stdout agrees.
+stdout agrees. In SE mode gem5 carries out system calls itself, outside the simulated core:
+a call costs only the instructions around its `ecall`, not a trip through a kernel. Scores of
+programs that differ in how many calls they make are therefore inflated: the buffered `cat` scores
+about 62× on 4 KiB of stdin, mostly from making 1/64 as many calls. The `cksum` score (about 4×,
+on a 64 KiB file and 16 KiB of stdin) comes mostly from the CRC loop.
 
 **Tasks:**
 - `task0002`: `cksum` from sbase (suckless; MIT; commit c546c3a; `tasks/task0002/src`), built with
@@ -186,8 +190,9 @@ run_poc.py               runs the checker over the good + wrong submissions and 
   # one-off: an image with gem5's build/run dependencies, then compile RISCV gem5 in it
   docker build -t gem5-rv:local - < Benchmark/gem5/Dockerfile.example   # see below
   docker run --rm --platform linux/arm64 -v "$PWD/gem5":/gem5 gem5-rv:local \
-         bash -lc 'cd /gem5 && scons build/RISCV/gem5.opt -j5 --linker=lld'
-  # (--linker=lld keeps the final link within a small Docker VM; GNU ld can OOM there)
+         bash -lc 'cd /gem5 && scons build/RISCV/gem5.opt -j2 --linker=lld'
+  # (--linker=lld keeps the final link within a small Docker VM; GNU ld can OOM there; with 8 GB
+  #  for the VM, more than two jobs ran out of memory on the generated inst-constrs.cc)
   export GEM5_DOCKER_IMAGE=gem5-rv:local GEM5_DIR="$PWD/gem5"
   export BENCH_GEM5_TMP=/tmp   # a Docker-file-shared dir, since the default temp dir may not be
   ```

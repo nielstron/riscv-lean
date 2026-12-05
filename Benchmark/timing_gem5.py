@@ -357,7 +357,7 @@ def measure_program(task: harness.Task, submission: bytes, inputs: list | None =
         def command(jd_in: str, args: list[str], gem5: str, config: str) -> str:
             return (f"cd {jd_in}/root && {gem5} --outdir={jd_in}/out {config} {jd_in}/prog.elf "
                     f"--stdin {jd_in}/stdin.bin --stdout {jd_in}/stdout --stderr {jd_in}/stderr "
-                    f"--cpu {cpu} -- {' '.join(shlex.quote(a) for a in args)} > {jd_in}/out/run.log 2>&1")
+                    f"--cpu {cpu} {' '.join(shlex.quote('--arg=' + a) for a in args)} > {jd_in}/out/run.log 2>&1")
 
         local = os.environ.get("GEM5_BIN")
         if local:
