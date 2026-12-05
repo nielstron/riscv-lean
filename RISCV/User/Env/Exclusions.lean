@@ -49,6 +49,41 @@ rest of the call stays modeled.
   the model's outcome sets were enumerated directly.
 * **Predicate:** `rmdir`, or `rename` with either argument, whose last non-empty component is `.`
   or `..` (trailing slashes ignored).
+
+## E4. `lseek` with `SEEK_END` on a directory
+
+* **SibylFS:** `lseek(fd, 0, SEEK_END)` on a directory fails with `EOVERFLOW` (the directory's
+  size is not modeled).
+* **Linux:** depends on the file system: tmpfs (`dcache_dir_lseek`) fails with `EINVAL`, ext4
+  succeeds, overlayfs returns 2^63-1.
+* **Evidence:** SibylFS's test suite run on Linux 6.12 (`scripts/sibylcheck/runlinux.sh`):
+  `file_descriptors/adhoc_lseek_tests` is rejected on tmpfs (`EINVAL`) and accepted on ext4; on
+  overlayfs the call returns 9223372036854775807.
+* **Predicate:** `lseek` with whence `SEEK_END` on a descriptor whose open file description refers
+  to a directory.
+
+## E5. The link count of the root directory and of removed directories
+
+* **SibylFS:** the root directory starts with link count 1 (`default_st_nlink`; only `mkdir` adds
+  the link of a new directory's own entry), and a removed directory keeps link count 1 (`rmdir`
+  subtracts one).
+* **Linux:** a directory has link count 2 plus its subdirectories, the root of the program's tree
+  included; a removed directory has link count 0.
+* **Evidence:** `mkdir/adhoc_mkdir_link_count` (`stat "/"`: 2 on Linux, 1 in the model) and
+  `rmdir/adhoc_rmdir_cwd` (`stat "."` after removing the working directory: 0 on Linux, 1 in the
+  model), on tmpfs and ext4.
+* **Predicate:** a `stat`, `lstat` or `fstat` whose result is the root directory or a directory
+  whose recorded parent does not contain it (`staleDir`: removed, or renamed, E1). It is checked
+  on the model's result, before the result reaches the program; these calls change no state.
+
+## E6. The owner of a symbolic link
+
+* **SibylFS:** `dhops_symlink` never sets an owner, so every symbolic link is owned by uid and gid
+  0 (`mkdir` and `open` with `O_CREAT` do set the creator as owner).
+* **Linux:** a symbolic link is owned by the process that creates it.
+* **Evidence:** `permissions/adhoc_create_owner`: a link created by user 1 has `st_uid` 1 on
+  Linux and 0 in the model. The programs here run as uid 1000.
+* **Predicate:** an `lstat` whose result is a symbolic link (checked on the result, as E5).
 -/
 
 namespace RV64.User.Env
@@ -78,6 +113,12 @@ def resNameTainted (s : dir_heap_state) : res_name dh_dir_ref dh_file_ref → Bo
   | .RN_file d _ _ _ => taintedDir s resolve_fuel d
   | .RN_none d _ _ => taintedDir s resolve_fuel d
   | .RN_error .. => false
+
+/-- E5: `st` is the root directory or a directory its recorded parent does not contain. -/
+def dirLinkCountOff (s : dir_heap_state) (st : ty_stats) : Bool :=
+  st.st_kind == .S_IFDIR &&
+    (let d := dh_dir_ref.Dir_ref st.st_ino
+     d == dhRoot || staleDir s d)
 
 /-- E3: the last non-empty component of `p` is `.` or `..`. -/
 def finalDot (p : ByteSeq) : Bool :=

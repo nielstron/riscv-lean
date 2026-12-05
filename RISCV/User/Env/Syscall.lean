@@ -188,6 +188,7 @@ def fstat (nr : Nat) (fd : Int) (buf : Nat) : SysM Unit := do
     let st := match fid_st.fids_entry with
       | .File_ref_entry f => dhops_stat_file fs f
       | .Dir_ref_entry d => dhops_stat_dir fs d
+    if dirLinkCountOff fs st then unsupported nr "E5: link count of the root or a removed directory"
     writeBytes buf (← encodeStat nr st)
     ret 0
 
@@ -324,6 +325,9 @@ def handlers (nr : Nat) : List (Nat × SysM Unit) := [
     let fd ← argFd 0
     if fd ≥ 0 && (← isStream fd.toNat) then unsupported nr "lseek on a standard stream"
     if fd ≥ 0 && ((← world).dirs.lookup fd.toNat).isSome then unsupported nr "lseek on a directory being read"
+    if fd ≥ 0 && (← argNat 2) % 2 ^ 32 = SEEK_END then
+      if let some (_, fid_st) := lookup_fid_of_fd (← os) pid1 (.FD fd.toNat) then
+        if let .Dir_ref_entry _ := fid_st.fids_entry then unsupported nr "E4: SEEK_END on a directory"
     retEv nr (← sibyl nr (.OS_LSEEK (.FD fd.toNat) (← argInt 1) ((← arg 2).setWidth 32).toInt))
 ),
   (SYS_getdents64, do
@@ -374,7 +378,11 @@ def handlers (nr : Nat) : List (Nat × SysM Unit) := [
       else if flags = AT_SYMLINK_NOFOLLOW then pure (.OS_LSTAT (cs path))
       else unsupported nr "newfstatat flags"
     match ← fsCmd nr cmd [path] with
-    | .Value (.RV_stats st) => writeBytes (← argNat 2) (← encodeStat nr st); ret 0
+    | .Value (.RV_stats st) =>
+      if dirLinkCountOff (← os).oss_fs_state st then
+        unsupported nr "E5: link count of the root or a removed directory"
+      if flags = AT_SYMLINK_NOFOLLOW && st.st_kind == .S_IFLNK then unsupported nr "E6: owner of a symbolic link"
+      writeBytes (← argNat 2) (← encodeStat nr st); ret 0
     | ev => retEv nr ev
 ),
   (SYS_fstat, do

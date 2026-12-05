@@ -128,7 +128,17 @@ def cases : List Case := [
   { name := "c-excl-dot", elf := some "Test/c/bin/excl_dot.elf", fuel := 10000000,
     wi := { argv := [str "excl_dot"] },
     expect := some { fs := { entries := [([], .dir 0o755), (path "d", .dir 0o755)], links := [] },
-                     out := [], err := [], fin := .unsupported LinuxAbi.SYS_unlinkat } }
+                     out := [], err := [], fin := .unsupported LinuxAbi.SYS_unlinkat } },
+  { name := "c-excl-lseekdir", elf := some "Test/c/bin/excl_lseekdir.elf", fuel := 10000000,
+    wi := { argv := [str "excl_lseekdir"] },
+    expect := some { fs := emptyTree, out := [], err := [], fin := .unsupported LinuxAbi.SYS_lseek } },
+  { name := "c-excl-rootstat", elf := some "Test/c/bin/excl_rootstat.elf", fuel := 10000000,
+    wi := { argv := [str "excl_rootstat"] },
+    expect := some { fs := emptyTree, out := [], err := [], fin := .unsupported LinuxAbi.SYS_newfstatat } },
+  { name := "c-excl-symowner", elf := some "Test/c/bin/excl_symowner.elf", fuel := 10000000,
+    wi := { argv := [str "excl_symowner"] },
+    expect := some { fs := { entries := [([], .dir 0o755), (path "link", .symlink (str "target"))], links := [] },
+                     out := [], err := [], fin := .unsupported LinuxAbi.SYS_newfstatat } }
 ]
 
 /-- The proved programs are the assembled ones. -/
