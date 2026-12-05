@@ -12,3 +12,4 @@ import RISCV.User.Env.Example
 import RISCV.User.Env.Memory
 import RISCV.User.Env.ExampleCat
 import RISCV.User.Env.ExampleMem
+import RISCV.User.Env.Files
