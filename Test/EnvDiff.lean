@@ -189,6 +189,144 @@ partial def search (img : Image) (wi : WorldInput) (fuel : Nat) (linux : Observa
         if ← search img wi fuel linux budget seen (assign ++ [(pos, v)]) (od + ed) then return true
     return false
 
+/-! ## Replaying Linux's system calls
+
+Under qemu, `run.py` also records the system calls the program made on Linux and their results.
+The model must be able to make the same calls with the same results, in the same order, and end
+with the same observation: a stronger check than the observation alone, since a wrong result can
+leave no trace in the output. -/
+
+/-- A system call the model made: its number, its result (`a0`, signed; `none` if the call ended
+the run), the choice position and the number of menus offered before it. -/
+structure Call where
+  nr : Nat
+  ret : Option Int
+  pos : Nat
+  picksBefore : Nat
+
+/-- `runIO` (`Run.lean`), also logging the system calls. `replay` checks that it ends as `runIO`
+does. -/
+def runLog : Nat → RV64.User.State → World → Choices → Nat → Mem → Array Call → RunResult × Array Call
+  | 0, _, _, _, _, _, log => (.timeout, log)
+  | fuel + 1, s, w, c, pos, M, log =>
+    if let some why := wild w.regions s then (.done w .wildAccess why, log) else
+    match RV64.User.step s with
+    | .ok s' =>
+      let M' := record s s' M
+      runLog fuel { s' with mem := M'.read } w c pos M' log
+    | .error .ecall =>
+      let call (ret) := { nr := (s.getX 17).toNat, ret, pos, picksBefore := w.picks.length : Call }
+      match ((doSyscall.run c).run).run ⟨s, w, pos, M⟩ with
+      | (.ok (), sys) =>
+        runLog fuel sys.m sys.w c sys.pos sys.mem (log.push (call (some (sys.m.getX 10).toInt)))
+      | (.error (f, why), sys) => (.done sys.w f why, log.push (call none))
+    | .error .ebreak => (.done w (.signal .SIGTRAP) "ebreak", log)
+    | .error .misalignedAtomic => (.done w (.signal .SIGBUS) "misaligned atomic", log)
+    | .error .illegal =>
+      match RV64.User.fetch s with
+      | some (.csr _ _ _ _ csr, _) =>
+        if externalCsr csr then (.done w (.unsupported (csrCode csr)) "external CSR", log)
+        else (.done w (.signal .SIGILL) "illegal instruction", log)
+      | _ => (.done w (.signal .SIGILL) "illegal instruction", log)
+
+/-- `runImage`, logging the system calls -/
+def runImageLog (P : Image) (wi : WorldInput) (c : Choices) (n : Nat) : RunResult × Array Call :=
+  let s := entryState P wi c
+  let M : Mem := { base := s.mem,
+                   baseRanges := P.segments.map (fun (lo, bs, _) => (lo, lo + bs.size)) ++
+                     [((s.getX 2).toNat, stackTop)] }
+  runLog n s (initWorld P wi) c entryChoices M #[]
+
+/-- qemu's names of the modeled system calls -/
+def callNames : List (String × Nat) := open LinuxAbi in [
+  ("openat", SYS_openat), ("close", SYS_close), ("read", SYS_read), ("write", SYS_write),
+  ("readv", SYS_readv), ("writev", SYS_writev), ("pread64", SYS_pread64),
+  ("pwrite64", SYS_pwrite64), ("lseek", SYS_lseek), ("getdents64", SYS_getdents64),
+  ("mkdirat", SYS_mkdirat), ("unlinkat", SYS_unlinkat), ("renameat2", SYS_renameat2),
+  ("linkat", SYS_linkat), ("symlinkat", SYS_symlinkat), ("readlinkat", SYS_readlinkat),
+  ("newfstatat", SYS_newfstatat), ("fstat", SYS_fstat), ("truncate", SYS_truncate),
+  ("chdir", SYS_chdir), ("fchmodat", SYS_fchmodat), ("umask", SYS_umask), ("ioctl", SYS_ioctl),
+  ("brk", SYS_brk), ("mmap", SYS_mmap), ("munmap", SYS_munmap),
+  ("set_tid_address", SYS_set_tid_address), ("fcntl", SYS_fcntl), ("getpid", SYS_getpid),
+  ("gettid", SYS_gettid), ("exit", SYS_exit), ("exit_group", SYS_exit_group)]
+
+def callName (nr : Nat) : String := ((callNames.find? (·.2 == nr)).map (·.1)).getD s!"#{nr}"
+
+/-- Linux's calls: name and result (`none`: an address, or no return) -/
+def parseCalls (j : Json) : Except String (Option (List (String × Option Int))) := do
+  match j.getObjVal? "calls" with
+  | .error _ | .ok .null => return none
+  | .ok a =>
+    some <$> (← a.getArr?).toList.mapM fun c => do
+      let c ← c.getArr?
+      let n ← c[0]!.getStr?
+      let r := match c[1]!.getInt? with | .ok v => some v | .error _ => none
+      return (n, r)
+
+/-- Does the model's call match Linux's? Results that qemu prints as addresses are not compared. -/
+def callMatches (m : Call) (l : String × Option Int) : Bool :=
+  callName m.nr == l.1 && (l.2.isNone || m.ret.isNone || m.ret == l.2)
+
+/-- the index of the first call that does not match (the length of the shorter list if all do) -/
+def firstMismatch (m : Array Call) (l : List (String × Option Int)) : Nat :=
+  ((m.toList.zip l).takeWhile fun (a, b) => callMatches a b).length
+
+/-- Calls whose result is `1 + k % m` for a plain choice `k` (not a menu) taken first in the call:
+the process id (`tid`), and the length of a read from stdin (`Sys.read`). -/
+def plainChoiceCalls : List Nat :=
+  [LinuxAbi.SYS_set_tid_address, LinuxAbi.SYS_getpid, LinuxAbi.SYS_gettid, LinuxAbi.SYS_read]
+
+/-- Choices under which the model makes Linux's calls and ends with Linux's observation. As
+`search`, guided by the first call that differs: a menu offered before it is changed (latest
+first), and a change is followed only if more calls then match. The process id and the length of a
+stdin read are plain choices, not menus: when such a call differs, its choice is set so that it
+gives Linux's value (`plainChoiceCalls`). -/
+partial def replay (img : Image) (wi : WorldInput) (fuel : Nat) (linux : Observation)
+    (calls : List (String × Option Int)) (budget : IO.Ref Nat)
+    (seen : IO.Ref (Std.HashSet (List (Nat × Nat)))) (assign : List (Nat × Nat))
+    (progress : Nat := 0) : IO (Except (Nat × Array Call) Unit) := do
+  let key := assign.mergeSort (fun a b => a.1 ≤ b.1)
+  if (← seen.get).contains key then return .error (0, #[])
+  seen.modify (·.insert key)
+  if (← budget.get) = 0 then return .error (0, #[])
+  budget.modify (· - 1)
+  let c := choicesOf assign
+  let (r, log) := runImageLog img wi c fuel
+  let d := firstMismatch log calls
+  let same := d = log.size && d = calls.length
+  if same && Observe r == some linux then
+    -- the logging copy must agree with the model's own loop
+    if Observe (runImage img wi c fuel) != Observe r then
+      throw (IO.userError "runLog and runIO disagree")
+    return .ok ()
+  if assign ≠ [] && d ≤ progress && !same then return .error (d, log)
+  let mut best : Nat × Array Call := (d, log)
+  -- a result given by a plain choice
+  if h : d < log.size then
+    if plainChoiceCalls.contains log[d].nr then
+      if let some (_, some v) := calls[d]? then
+        if v > 0 && !(assign.any (·.1 == log[d].pos)) then
+          match ← replay img wi fuel linux calls budget seen (assign ++ [(log[d].pos, (v - 1).toNat)]) d with
+          | .ok () => return .ok ()
+          | .error e => if e.1 > best.1 then best := e
+  -- menus offered before the first differing call returned (or all, if every call matched)
+  let limit : Option Nat := (log[d + 1]?).map (·.picksBefore)
+  let picks := w_picks r
+  let n := picks.length
+  let cands := (picks.zipIdx.filter fun ((pos, len, _, _), i) =>
+    -- `picks` is latest first: index i is the (n - 1 - i)-th menu offered
+    len > 1 && (limit.all fun k => decide (n - 1 - i < k)) && !(assign.any (·.1 == pos))).map (·.1)
+  for (pos, len, _, _) in cands do
+    for v in (List.range len).drop 1 do
+      match ← replay img wi fuel linux calls budget seen (assign ++ [(pos, v)]) d with
+      | .ok () => return .ok ()
+      | .error e => if e.1 > best.1 then best := e
+  return .error best
+where
+  w_picks : RunResult → List (Nat × Nat × Nat × Nat)
+    | .done w _ _ => w.picks
+    | .timeout => []
+
 /-! ## Main -/
 
 def check (cases : List Case) (file : String) : IO UInt32 := do
@@ -227,6 +365,21 @@ def check (cases : List Case) (file : String) : IO UInt32 := do
         | none => some (m, n)) none
       if let some (m, _) := best then
         for l in diff m linux do IO.println l
+      continue
+    -- the system calls, when Linux's were recorded
+    if let some calls ← IO.ofExcept (parseCalls r) then
+      let budget ← IO.mkRef searchBudget
+      match ← replay (← t.image) t.wi t.fuel linux calls budget (← IO.mkRef {}) [] with
+      | .ok () =>
+        IO.println s!"{t.name}: calls replayed ({calls.length} calls, {searchBudget - (← budget.get)} runs)"
+      | .error (d, log) =>
+        failed := failed + 1
+        IO.println s!"{t.name}: CALLS DIFFER at call {d + 1}{if (← budget.get) = 0 then " (search budget exhausted)" else ""}"
+        let fmtRet (o : Option Int) := match o with | some v => toString v | none => "-"
+        for i in [d - min d 3 : min (d + 2) (max log.size calls.length)] do
+          let m := (log[i]?).map fun c => s!"{callName c.nr} = {fmtRet c.ret}"
+          let l := (calls[i]?).map fun (n, r) => s!"{n} = {fmtRet r}"
+          IO.println s!"  {i + 1}: model {m.getD "<none>"}   linux {l.getD "<none>"}"
   IO.println s!"{compared} compared, {failed} failed"
   return if failed = 0 then 0 else 1
 

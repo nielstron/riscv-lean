@@ -10,8 +10,14 @@ stdin is written in pieces of 1 to 16 bytes with pauses of up to 2 ms between th
 and pauses drawn from a generator seeded with the case name), so that the program's reads see
 partial data, as the model's stream reads allow.
 
+Under qemu-riscv64 the program runs with `-strace`, and the result also lists the system calls it
+made (`calls`: name and return value, `null` where qemu prints an address). qemu writes the trace to
+the same stderr as the program (a log file would take a file descriptor the program would see), so
+`split_strace` takes the two apart: the program's bytes are exactly the ones a call writes between
+the end of its trace header and its ` = N`.
+
 With `--native` (inside a riscv64 Linux, see `scripts/linuxvm`) the program runs directly on the
-kernel instead of under qemu-riscv64.
+kernel instead of under qemu-riscv64, without a call trace.
 """
 import hashlib, json, os, platform, random, stat, struct, subprocess, sys, threading, time
 
@@ -129,6 +135,73 @@ def run_piecewise(cmd, exe, cwd, data, seed):
     return subprocess.CompletedProcess(cmd, p.returncode, out['out'], out['err'])
 
 
+import re
+
+CALL = re.compile(rb'(\d+) ([a-z_0-9]+)\(')
+RESULT = re.compile(rb' = (-?\d+|0x[0-9a-fA-F]+)(?: errno=(\d+) \([^)\n]*\))?\n')
+
+
+def args_end(s, i):
+    """index just past the `)` closing the argument list that starts at `i` (after `(`)"""
+    depth, quoted = 1, False
+    while i < len(s):
+        c = s[i:i + 1]
+        if quoted:
+            if c == b'\\':
+                i += 1
+            elif c == b'"':
+                quoted = False
+        elif c == b'"':
+            quoted = True
+        elif c == b'(':
+            depth += 1
+        elif c == b')':
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    raise ValueError('unterminated call')
+
+
+def split_strace(s):
+    """(program's stderr, calls) from qemu -strace output mixed with the program's stderr"""
+    err, calls, i = bytearray(), [], 0
+    while i < len(s):
+        m = CALL.match(s, i)
+        if not m:
+            # a signal report (`--- SIGSEGV ... ---`) or qemu's own message: one line, not the program's
+            j = s.find(b'\n', i)
+            j = len(s) if j < 0 else j + 1
+            if not (s.startswith(b'--- ', i) or s.startswith(b'qemu: ', i)):
+                raise ValueError(f'unexpected stderr text {s[i:j][:80]!r}')
+            i = j
+            continue
+        name = m.group(2).decode()
+        j = args_end(s, m.end())
+        if name in ('exit', 'exit_group') and s[j:j + 1] == b'\n':  # these do not return
+            calls.append([name, None]); i = j + 1
+            continue
+        # the result: the first ` = N` such that the bytes before it are N bytes the call wrote
+        k, found = j, None
+        while True:
+            r = RESULT.search(s, k)
+            if not r:
+                break
+            v = r.group(1)
+            n = None if v.startswith(b'0x') else int(v)
+            if r.start() == j or (n is not None and n == r.start() - j):
+                found = r; break
+            k = r.start() + 1
+        if found is None:
+            raise ValueError(f'no result for {name} at {i}')
+        err += s[j:found.start()]
+        v = found.group(1)
+        ret = None if v.startswith(b'0x') else (-int(found.group(2)) if found.group(2) else int(v))
+        calls.append([name, ret])
+        i = found.end()
+    return bytes(err), calls
+
+
 def run(case):
     prog = f'/progs/{case["name"]}'
     with open(prog, 'wb') as f:
@@ -147,9 +220,11 @@ def run(case):
         cmd, exe = (argv if argv else [prog.encode()]), prog
     else:
         # qemu -0 sets the guest's argv[0]; the environment is empty, as in the model
-        cmd, exe = [QEMU] + (['-0', argv[0]] if argv else []) + [prog] + argv[1:], None
+        cmd, exe = [QEMU, '-strace'] + (['-0', argv[0]] if argv else []) + [prog] + argv[1:], None
     p = run_piecewise(cmd, exe, root, bytes.fromhex(case['stdin']), case['name'])
-    err, notes = p.stderr, []
+    err, notes, calls = p.stderr, [], None
+    if not NATIVE:
+        err, calls = split_strace(err)
     if p.returncode < 0:
         fin = {'signal': -p.returncode}
         # qemu reports a fatal guest signal on its own stderr; that line is not the program's
@@ -162,7 +237,7 @@ def run(case):
         fin = {'exit': p.returncode}
     entries, links = dump(root)
     return {'name': case['name'], 'tree': entries, 'links': links, 'out': p.stdout.hex(),
-            'err': err.hex(), 'fin': fin, 'notes': notes}
+            'err': err.hex(), 'fin': fin, 'notes': notes, 'calls': calls}
 
 
 def main():
