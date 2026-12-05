@@ -325,7 +325,7 @@ def codeReads (e M hc base code : Expr) : MetaM (Array Expr) := do
 
 /-- Normalize the state after a step: register values, and loaded values from the memory table
 (bytes of the code become literals). -/
-def normState (s' s M hM : Expr) : MetaM (Expr × Expr) := do
+def normState (s' M hM : Expr) : MetaM (Expr × Expr) := do
   let (nctx, nsp) ← normSimpContext
   let mut thms := nctx.simpTheorems
   let mut t0 := thms[0]!
@@ -371,7 +371,7 @@ def advance (g : MVarId) (tgt s w c pos M hw hM hf hstep : Expr) (nE : Expr) :
     TacticM (MVarId × List MVarId) := g.withContext do
   let some (_, _, rhs) := (← inferType hstep).eq? | throwError "env_step: bad step equation"
   let s' := rhs.appArg!
-  let (sn, e) ← normState s' s M hM
+  let (sn, e) ← normState s' M hM
   let hstep ← mkAppM ``step_norm #[hstep, ← mkExpectedTypeHint e (← mkEq s' sn)]
   let some (_, _, fr) := (← inferType hf).eq? | throwError "env_step: bad fetch equation"
   let i := fr.appArg!.appFn!.appArg!
@@ -398,7 +398,7 @@ def advance (g : MVarId) (tgt s w c pos M hw hM hf hstep : Expr) (nE : Expr) :
       (← mkCongrArg (← mkAppM' (← mkConstWithFreshMVarLevels ``runIO) #[nE, sn, w, c, pos]) pM)
     hM' ← mkEqTrans (← mkAppM ``And.right #[both]) (← mkCongrArg readC pM)
     -- the code is still in memory
-    let (hc, base, code) ← findCodeAt M
+    let (_, base, code) ← findCodeAt M
     let codeT ← mkAppM ``CodeAt #[← mkAppM ``Mem.read #[rM.expr], base, code]
     let m ← mkFreshExprSyntheticOpaqueMVar codeT `code
     let rem ← Lean.Elab.Tactic.run m.mvarId! (do
