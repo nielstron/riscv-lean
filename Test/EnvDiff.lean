@@ -1,5 +1,7 @@
 import Lean.Data.Json
+import Std.Data.HashSet
 import Test.EnvCases
+import Test.EnvRandom
 
 /-!
 Differential test of the environment model against Linux.
@@ -154,34 +156,48 @@ def choicesOf (assign : List (Nat × Nat)) : Choices := ⟨fun p => (assign.look
 
 def isPrefix (a b : ByteSeq) : Bool := a.length ≤ b.length && b.take a.length == a
 
+/-- the length of the common prefix of `a` and `b` -/
+def commonPrefix (a b : ByteSeq) : Nat := ((a.zip b).takeWhile fun (x, y) => x == y).length
+
 /-- Is there an assignment of menu choices, extending `assign`, under which `img` produces
-`linux`? Each node costs one run; `budget` counts the runs left. -/
+`linux`? Each node costs one run; `budget` counts the runs left. Unassigned menus take their first
+entry. The run is changed where it first goes wrong: only menus offered before the first byte where
+stdout or stderr differs from Linux's can be the cause, and the latest of them is tried first. A
+changed run is followed further only if it goes wrong later than before (`progress`, the length of
+the matching prefixes), or matches both streams entirely. `seen` holds the assignments already run. -/
 partial def search (img : Image) (wi : WorldInput) (fuel : Nat) (linux : Observation)
-    (budget : IO.Ref Nat) (assign : List (Nat × Nat)) : IO Bool := do
+    (budget : IO.Ref Nat) (seen : IO.Ref (Std.HashSet (List (Nat × Nat))))
+    (assign : List (Nat × Nat)) (progress : Nat := 0) : IO Bool := do
+  let key := assign.mergeSort (fun a b => a.1 ≤ b.1)
+  if (← seen.get).contains key then return false
+  seen.modify (·.insert key)
   if (← budget.get) = 0 then return false
   budget.modify (· - 1)
   match runImage img wi (choicesOf assign) fuel with
   | .timeout => return false
   | r@(.done w _ _) =>
     if Observe r == some linux then return true
-    match w.picks.reverse[assign.length]? with
-    | none => return false
-    | some (pos, len, outLen, errLen) =>
-      -- what was printed before this choice is fixed by the earlier ones
-      unless isPrefix (w.out.take outLen) linux.out && isPrefix (w.err.take errLen) linux.err do
-        return false
-      for v in List.range len do
-        if ← search img wi fuel linux budget (assign ++ [(pos, v)]) then return true
-      return false
+    let od := commonPrefix w.out linux.out
+    let ed := commonPrefix w.err linux.err
+    let full := isPrefix linux.out w.out && isPrefix linux.err w.err && od = linux.out.length && ed = linux.err.length
+    if assign ≠ [] && od + ed ≤ progress && !full then return false
+    let cands := w.picks.filter fun (pos, len, o, e) =>
+      len > 1 && o ≤ od && e ≤ ed && !(assign.any (·.1 == pos))
+    -- `w.picks` is latest first
+    for (pos, len, _, _) in cands do
+      for v in (List.range len).drop 1 do
+        if ← search img wi fuel linux budget seen (assign ++ [(pos, v)]) (od + ed) then return true
+    return false
 
 /-! ## Main -/
 
-def check (file : String) : IO UInt32 := do
+def check (cases : List Case) (file : String) : IO UInt32 := do
   let j ← IO.ofExcept (Json.parse (← IO.FS.readFile file))
   let results ← IO.ofExcept j.getArr?
   let mut failed := 0
   let mut compared := 0
   for t in cases do
+    (← IO.getStdout).flush
     let some r := results.find? (fun r => match r.getObjValAs? String "name" with | .ok n => n == t.name | _ => false)
       | IO.println s!"{t.name}: no Linux result"; failed := failed + 1; continue
     let linux ← IO.ofExcept (parseObservation r)
@@ -198,7 +214,7 @@ def check (file : String) : IO UInt32 := do
     let budget ← IO.mkRef searchBudget
     if allowed.contains linux then
       IO.println s!"{t.name}: ok (produced by a choice stream)"
-    else if ← search (← t.image) t.wi t.fuel linux budget [] then
+    else if ← search (← t.image) t.wi t.fuel linux budget (← IO.mkRef {}) [] then
       IO.println s!"{t.name}: ok (found by search, {searchBudget - (← budget.get)} runs)"
     else
       failed := failed + 1
@@ -215,11 +231,16 @@ def check (file : String) : IO UInt32 := do
   return if failed = 0 then 0 else 1
 
 def main (args : List String) : IO UInt32 := do
+  -- `--random SEED N` adds N generated cases (Test/EnvRandom.lean)
+  let (args, all) := match args.reverse with
+    | n :: seed :: "--random" :: rest =>
+      (rest.reverse, cases ++ EnvRandom.cases seed.toNat! n.toNat!)
+    | _ => (args, cases)
   match args with
   | ["cases"] =>
-    IO.println (Json.arr (← cases.toArray.mapM caseJson)).pretty
+    IO.println (Json.arr (← all.toArray.mapM caseJson)).pretty
     return 0
-  | ["check", file] => check file
+  | ["check", file] => check all file
   | _ =>
-    IO.eprintln "usage: envdiff cases | envdiff check FILE"
+    IO.eprintln "usage: envdiff cases [--random SEED N] | envdiff check FILE [--random SEED N]"
     return 2
