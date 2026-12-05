@@ -147,15 +147,16 @@ def le (n : Nat) (v : Int) : ByteSeq :=
   let u := (v % (2 ^ (8 * n) : Int)).toNat
   (List.range n).map fun i => ((u >>> (8 * i)) % 256).toUInt8
 
-/-- A NUL-terminated string argument (a path). Linux returns `ENAMETOOLONG` past `PATH_MAX`; we
-end the run as unsupported there. -/
-def readCString (nr a : Nat) : SysM ByteSeq := do
-  let rec go (fuel i : Nat) (acc : ByteSeq) : SysM ByteSeq := do
+/-- A NUL-terminated string argument (a path), or `none` if its first `PATH_MAX` bytes contain no
+NUL: Linux then fails with `ENAMETOOLONG` (`fs/namei.c`, `getname_flags`), before any other check
+of the call. -/
+def readCString (a : Nat) : SysM (Option ByteSeq) := do
+  let rec go (fuel i : Nat) (acc : ByteSeq) : SysM (Option ByteSeq) := do
     match fuel with
-    | 0 => unsupported nr "path longer than PATH_MAX"
+    | 0 => return none
     | fuel + 1 =>
       let b ← readBytes (a + i) 1
-      if b = [0] then return acc.reverse else go fuel (i + 1) (b ++ acc)
+      if b = [0] then return some acc.reverse else go fuel (i + 1) (b ++ acc)
   go PATH_MAX 0 []
 
 /-- Finish the call: `a0 := v`, continue after the `ecall`. -/

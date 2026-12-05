@@ -53,15 +53,16 @@ def argNat (i : Nat) : SysM Nat := return (← arg i).toNat
 def argFd (i : Nat) : SysM Int := return ((← arg i).setWidth 32).toInt
 
 /-- A path argument of an `*at` call: `dirfd` must be `AT_FDCWD`. -/
-def atPath (nr dirfdIdx pathIdx : Nat) : SysM ByteSeq := do
+def atPath (nr dirfdIdx pathIdx : Nat) : SysM (Option ByteSeq) := do
   unless (← argFd dirfdIdx) = AT_FDCWD do unsupported nr "dirfd other than AT_FDCWD"
-  readCString nr (← argNat pathIdx)
+  readCString (← argNat pathIdx)
 
-/-- Run a path command after the confinement check of `paths` (and exclusions E1 and E3 for
-`rmdir`/`rename`). -/
+/-- Run a path command after exclusion E7 and the confinement check of `paths` (and exclusions E1
+and E3 for `rmdir`/`rename`). -/
 def fsCmd (nr : Nat) (cmd : ty_os_command) (paths : List ByteSeq) (rmdirOrRename : Bool := false) :
     SysM (error_or_value ret_value) := do
   let os ← os
+  if paths.any longName then unsupported nr "E7: a name longer than NAME_MAX"
   for p in paths do
     if let some why := escape os cmd p then unsupported nr why
   if rmdirOrRename && paths.any finalDot then unsupported nr "E3: rmdir/rename of a path ending in . or .."
@@ -263,7 +264,7 @@ open Sys LinuxAbi in
 /-- The handler of each modeled system call, by number. -/
 def handlers (nr : Nat) : List (Nat × SysM Unit) := [
   (SYS_openat, do -- openat(dirfd, path, flags, mode)
-    let path ← atPath nr 0 1
+    let some path ← atPath nr 0 1 | retErr nr .ENAMETOOLONG
     let flags0 := (← argNat 2) % 2 ^ 32
     let flags := flags0 ^^^ (flags0 &&& O_LARGEFILE)
     unless flags ||| openFlagsModeled = openFlagsModeled do unsupported nr s!"open flags {flags}"
@@ -334,35 +335,36 @@ def handlers (nr : Nat) : List (Nat × SysM Unit) := [
     getdents64 nr (← argFd 0) (← argNat 1) (← argNat 2)
 ),
   (SYS_mkdirat, do -- mkdirat(dirfd, path, mode)
-    let path ← atPath nr 0 1
+    let some path ← atPath nr 0 1 | retErr nr .ENAMETOOLONG
     retEv nr (← fsCmd nr (.OS_MKDIR (cs path) (.File_perm ((← argNat 2) % 0o10000).toUInt32)) [path])
 ),
   (SYS_unlinkat, do -- unlinkat(dirfd, path, flags)
-    let path ← atPath nr 0 1
+    let some path ← atPath nr 0 1 | retErr nr .ENAMETOOLONG
     let flags ← argNat 2
     if flags = 0 then retEv nr (← fsCmd nr (.OS_UNLINK (cs path)) [path])
     else if flags = AT_REMOVEDIR then retEv nr (← fsCmd nr (.OS_RMDIR (cs path)) [path] (rmdirOrRename := true))
     else unsupported nr "unlinkat flags"
 ),
   (SYS_renameat2, do -- renameat2(olddirfd, oldpath, newdirfd, newpath, flags)
-    let src ← atPath nr 0 1
-    let dst ← atPath nr 2 3
+    let some src ← atPath nr 0 1 | retErr nr .ENAMETOOLONG
+    let some dst ← atPath nr 2 3 | retErr nr .ENAMETOOLONG
     unless (← argNat 4) = 0 do unsupported nr "renameat2 flags"
     retEv nr (← fsCmd nr (.OS_RENAME (cs src) (cs dst)) [src, dst] (rmdirOrRename := true))
 ),
   (SYS_linkat, do -- linkat(olddirfd, oldpath, newdirfd, newpath, flags)
-    let src ← atPath nr 0 1
-    let dst ← atPath nr 2 3
+    let some src ← atPath nr 0 1 | retErr nr .ENAMETOOLONG
+    let some dst ← atPath nr 2 3 | retErr nr .ENAMETOOLONG
     unless (← argNat 4) = 0 do unsupported nr "linkat flags"
     retEv nr (← fsCmd nr (.OS_LINK (cs src) (cs dst)) [src, dst])
 ),
   (SYS_symlinkat, do -- symlinkat(target, newdirfd, linkpath)
-    let tgt ← readCString nr (← argNat 0)
-    let path ← atPath nr 1 2
+    let some tgt ← readCString (← argNat 0) | retErr nr .ENAMETOOLONG
+    let some path ← atPath nr 1 2 | retErr nr .ENAMETOOLONG
+    if longName tgt then unsupported nr "E7: a name longer than NAME_MAX"
     retEv nr (← fsCmd nr (.OS_SYMLINK (cs tgt) (cs path)) [path])
 ),
   (SYS_readlinkat, do -- readlinkat(dirfd, path, buf, bufsiz)
-    let path ← atPath nr 0 1
+    let some path ← atPath nr 0 1 | retErr nr .ENAMETOOLONG
     let bufsiz := ((← arg 3).setWidth 32).toInt
     if bufsiz ≤ 0 then retErr nr .EINVAL else
     match ← fsCmd nr (.OS_READLINK (cs path)) [path] with
@@ -372,7 +374,7 @@ def handlers (nr : Nat) : List (Nat × SysM Unit) := [
     | ev => retEv nr ev
 ),
   (SYS_newfstatat, do -- newfstatat(dirfd, path, statbuf, flags)
-    let path ← atPath nr 0 1
+    let some path ← atPath nr 0 1 | retErr nr .ENAMETOOLONG
     let flags ← argNat 3
     let cmd ← if flags = 0 then pure (ty_os_command.OS_STAT (cs path))
       else if flags = AT_SYMLINK_NOFOLLOW then pure (.OS_LSTAT (cs path))
@@ -389,15 +391,15 @@ def handlers (nr : Nat) : List (Nat × SysM Unit) := [
     fstat nr (← argFd 0) (← argNat 1)
 ),
   (SYS_truncate, do -- truncate(path, length)
-    let path ← readCString nr (← argNat 0)
+    let some path ← readCString (← argNat 0) | retErr nr .ENAMETOOLONG
     retEv nr (← fsCmd nr (.OS_TRUNCATE (cs path) (← argInt 1)) [path])
 ),
   (SYS_chdir, do -- chdir(path)
-    let path ← readCString nr (← argNat 0)
+    let some path ← readCString (← argNat 0) | retErr nr .ENAMETOOLONG
     retEv nr (← fsCmd nr (.OS_CHDIR (cs path)) [path])
 ),
   (SYS_fchmodat, do -- fchmodat(dirfd, path, mode)
-    let path ← atPath nr 0 1
+    let some path ← atPath nr 0 1 | retErr nr .ENAMETOOLONG
     retEv nr (← fsCmd nr (.OS_CHMOD (cs path) (.File_perm ((← argNat 2) % 0o10000).toUInt32)) [path])
 ),
   (SYS_umask, do -- umask(mask)

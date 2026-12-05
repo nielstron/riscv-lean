@@ -84,6 +84,17 @@ rest of the call stays modeled.
 * **Evidence:** `permissions/adhoc_create_owner`: a link created by user 1 has `st_uid` 1 on
   Linux and 0 in the model. The programs here run as uid 1000.
 * **Predicate:** an `lstat` whose result is a symbolic link (checked on the result, as E5).
+
+## E7. A name longer than `NAME_MAX`
+
+* **SibylFS:** has no limit on the length of a name: the error `ENAMETOOLONG` is declared but never
+  raised, so a long name is looked up like any other (and is usually not found: `ENOENT`).
+* **Linux:** a path component longer than `NAME_MAX` (255) fails with `ENAMETOOLONG` when it is
+  looked up (`fs/namei.c`), also when it comes from a symbolic link's target.
+* **Evidence:** `Test/c/longpath.c`: `open` of a 256-byte name gives `ENAMETOOLONG` on Linux 6.12
+  (tmpfs and ext4) and `ENOENT` in the model.
+* **Predicate:** a path argument, or the target of a symbolic link being created, with a component
+  longer than `NAME_MAX`.
 -/
 
 namespace RV64.User.Env
@@ -119,6 +130,9 @@ def dirLinkCountOff (s : dir_heap_state) (st : ty_stats) : Bool :=
   st.st_kind == .S_IFDIR &&
     (let d := dh_dir_ref.Dir_ref st.st_ino
      d == dhRoot || staleDir s d)
+
+/-- E7: a component of `p` longer than `NAME_MAX` -/
+def longName (p : ByteSeq) : Bool := (p.splitOn 47).any (·.length > LinuxAbi.NAME_MAX)
 
 /-- E3: the last non-empty component of `p` is `.` or `..`. -/
 def finalDot (p : ByteSeq) : Bool :=
