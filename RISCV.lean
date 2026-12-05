@@ -14,3 +14,4 @@ import RISCV.User.Env.ExampleCat
 import RISCV.User.Env.ExampleMem
 import RISCV.User.Env.Files
 import RISCV.User.Env.Readdir
+import RISCV.User.Env.Paths
