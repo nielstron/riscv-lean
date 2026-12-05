@@ -1,0 +1,17 @@
+#!/bin/busybox sh
+# The guest's first process: mount what run.py needs, run the cases, print the results between
+# markers (base64, so the console cannot alter them) and power off.
+b=/bin/busybox
+$b mkdir -p /proc /dev /sandbox /tmp
+$b mount -t proc proc /proc
+$b mount -t devtmpfs dev /dev
+$b mount -t tmpfs -o mode=0755 tmpfs /sandbox
+$b mount -t tmpfs tmpfs /tmp
+/usr/bin/python3.13 -I /run.py --native < /cases.json > /tmp/out.json 2> /tmp/err.txt
+echo "@@@ status $?"
+echo "@@@ err"
+$b base64 /tmp/err.txt
+echo "@@@ out"
+$b base64 /tmp/out.json
+echo "@@@ end"
+$b poweroff -f

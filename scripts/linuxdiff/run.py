@@ -5,12 +5,16 @@ reads. For each case: wrap the machine code in a static riscv64 ELF (one PT_LOAD
 case's base address, entry at its start), build the initial tree in a fresh directory of a tmpfs,
 run the program there under qemu-riscv64 as uid/gid 1000 with umask 022, the case's argv, an
 empty environment and the case's stdin on a pipe, then record the tree, stdout, stderr and the exit status. Paths, names and contents are hex.
+
+With `--native` (inside a riscv64 Linux, see `scripts/linuxvm`) the program runs directly on the
+kernel instead of under qemu-riscv64.
 """
 import json, os, platform, stat, struct, subprocess, sys
 
 UID = GID = 1000
 SANDBOX = '/sandbox'
 QEMU = '/usr/bin/qemu-riscv64'
+NATIVE = '--native' in sys.argv[1:]
 
 
 def elf(code: bytes, base: int) -> bytes:
@@ -97,9 +101,13 @@ def run(case):
     os.chown(root, UID, GID)
     build(root, case['tree'], case['links'])
     argv = [bytes.fromhex(a) for a in case['argv']]
-    # qemu -0 sets the guest's argv[0]; the environment is empty, as in the model
-    cmd = [QEMU] + (['-0', argv[0]] if argv else []) + [prog] + argv[1:]
-    p = subprocess.run(cmd, cwd=root, input=bytes.fromhex(case['stdin']), env={},
+    if NATIVE:
+        # `executable` is the program; the first argument is its argv[0]
+        cmd, exe = (argv if argv else [prog.encode()]), prog
+    else:
+        # qemu -0 sets the guest's argv[0]; the environment is empty, as in the model
+        cmd, exe = [QEMU] + (['-0', argv[0]] if argv else []) + [prog] + argv[1:], None
+    p = subprocess.run(cmd, executable=exe, cwd=root, input=bytes.fromhex(case['stdin']), env={},
                        capture_output=True, preexec_fn=drop, timeout=300)
     err, notes = p.stderr, []
     if p.returncode < 0:
@@ -120,9 +128,12 @@ def run(case):
 def main():
     os.makedirs('/progs', exist_ok=True)
     cases = json.load(sys.stdin)
-    qemu = subprocess.run([QEMU, '--version'], capture_output=True, text=True).stdout.split('\n')[0]
+    if NATIVE:
+        runner = f'native {platform.machine()}'
+    else:
+        runner = subprocess.run([QEMU, '--version'], capture_output=True, text=True).stdout.split('\n')[0]
     fstype = [l.split()[2] for l in open('/proc/mounts') if l.split()[1] == SANDBOX]
-    print(f'# {qemu}; host kernel {platform.release()}; {SANDBOX} is {fstype}', file=sys.stderr)
+    print(f'# {runner}; kernel {platform.release()}; {SANDBOX} is {fstype}', file=sys.stderr)
     json.dump([run(c) for c in cases], sys.stdout, indent=1)
 
 
