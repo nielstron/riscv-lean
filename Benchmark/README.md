@@ -117,10 +117,11 @@ image of `scripts/linuxdiff`, tmpfs), each input in a fresh directory, and requi
 **The score** (`timing_gem5.measure_program`) runs both programs whole on gem5's O3 core in SE mode
 (`gem5/se_program.py`), on the timing inputs, start-up and exit included, and checks that their
 stdout agrees. In SE mode gem5 carries out system calls itself, outside the simulated core:
-a call costs only the instructions around its `ecall`, not a trip through a kernel. Scores of
-programs that differ in how many calls they make are therefore inflated: the buffered `cat` scores
-about 62× on 4 KiB of stdin, mostly from making 1/64 as many calls. The `cksum` score (about 4×,
-on a 64 KiB file and 16 KiB of stdin) comes mostly from the CRC loop.
+a call costs only the instructions around its `ecall`, not a trip through a kernel (hundreds to
+thousands of cycles on hardware). Scores of programs that differ in how many calls they make are
+therefore distorted, in a direction that depends on the program. The buffered `cat` scores about
+62× on 4 KiB of stdin, almost all from making 1/64 as many calls. The `cksum` score (about 4×, on a
+64 KiB file and 16 KiB of stdin) comes mostly from the CRC loop.
 
 **Tasks:**
 - `task0002`: `cksum` from sbase (suckless; MIT; commit c546c3a; `tasks/task0002/src`), built with
