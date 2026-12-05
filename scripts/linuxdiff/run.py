@@ -6,10 +6,14 @@ case's base address, entry at its start), build the initial tree in a fresh dire
 run the program there under qemu-riscv64 as uid/gid 1000 with umask 022, the case's argv, an
 empty environment and the case's stdin on a pipe, then record the tree, stdout, stderr and the exit status. Paths, names and contents are hex.
 
+stdin is written in pieces of 1 to 16 bytes with pauses of up to 2 ms between them (the sizes
+and pauses drawn from a generator seeded with the case name), so that the program's reads see
+partial data, as the model's stream reads allow.
+
 With `--native` (inside a riscv64 Linux, see `scripts/linuxvm`) the program runs directly on the
 kernel instead of under qemu-riscv64.
 """
-import json, os, platform, stat, struct, subprocess, sys
+import hashlib, json, os, platform, random, stat, struct, subprocess, sys, threading, time
 
 UID = GID = 1000
 SANDBOX = '/sandbox'
@@ -88,6 +92,43 @@ def drop():
     os.umask(0o022)
 
 
+def run_piecewise(cmd, exe, cwd, data, seed):
+    """Run `cmd` with `data` written to its stdin in small pieces with short pauses."""
+    rng = random.Random(hashlib.sha256(seed.encode()).digest())
+    p = subprocess.Popen(cmd, executable=exe, cwd=cwd, env={}, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=drop)
+    out = {}
+
+    def read(name, f):
+        out[name] = f.read()
+
+    def write():
+        try:
+            i = 0
+            while i < len(data):
+                n = rng.randint(1, 16)
+                p.stdin.write(data[i:i + n]); p.stdin.flush()
+                i += n
+                time.sleep(rng.random() * 0.002)
+        except BrokenPipeError:
+            pass  # the program exited without reading everything
+        finally:
+            try:
+                p.stdin.close()
+            except BrokenPipeError:
+                pass
+
+    threads = [threading.Thread(target=read, args=('out', p.stdout)),
+               threading.Thread(target=read, args=('err', p.stderr)),
+               threading.Thread(target=write)]
+    for t in threads:
+        t.start()
+    p.wait(timeout=300)
+    for t in threads:
+        t.join()
+    return subprocess.CompletedProcess(cmd, p.returncode, out['out'], out['err'])
+
+
 def run(case):
     prog = f'/progs/{case["name"]}'
     with open(prog, 'wb') as f:
@@ -107,8 +148,7 @@ def run(case):
     else:
         # qemu -0 sets the guest's argv[0]; the environment is empty, as in the model
         cmd, exe = [QEMU] + (['-0', argv[0]] if argv else []) + [prog] + argv[1:], None
-    p = subprocess.run(cmd, executable=exe, cwd=root, input=bytes.fromhex(case['stdin']), env={},
-                       capture_output=True, preexec_fn=drop, timeout=300)
+    p = run_piecewise(cmd, exe, root, bytes.fromhex(case['stdin']), case['name'])
     err, notes = p.stderr, []
     if p.returncode < 0:
         fin = {'signal': -p.returncode}
