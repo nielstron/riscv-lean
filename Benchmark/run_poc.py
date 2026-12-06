@@ -12,7 +12,8 @@ a tooling error here.
 
 Tasks: task0001 (Tier 1, a leaf function), task0002 (Tier 3, sbase cksum: the baseline submission
 is accepted; the optimized one is not, as its proof is not written), task0003 (Tier 3, cat: the
-buffered version is accepted with its proof).
+buffered version is accepted with its proof), task0004 (Tier 3, the jfdct filter: the baseline
+submission is accepted).
 
     python3 Benchmark/run_poc.py
 
@@ -42,6 +43,7 @@ EXPECT = {
     ("task0002", "optimized"): "reject",     # no proof yet (sorry)
     ("task0002", "wrong-refl"): "reject",    # the baseline's proof for a different program
     ("task0003", "buffered"): "accept",
+    ("task0004", "baseline"): "accept",
 }
 
 # Phase 2: (task, submission dir) -> expected *guard* verdict ("pass" / "mismatch").

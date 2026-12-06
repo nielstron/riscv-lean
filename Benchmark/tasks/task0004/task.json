@@ -1,43 +1,63 @@
 {
   "id": "task0004",
   "tier": 3,
-  "description": "jfdctint from TACLeBench (kernel/jfdctint, commit c6a0d73; IJG's integer forward DCT on one 8x8 block): fills the block from a fixed seed, transforms it, and exits 0 if the checksum matches; it reads no input and writes nothing. Built static with musl and gcc -O0 (build.sh). A submission may, for example, be the gcc -O2 build (submissions/task0004/O2).",
+  "description": "jfdct: the forward DCT of libjpeg (jfdctint.c from TACLeBench kernel/jfdctint, commit c6a0d73, unmodified) as a filter (src/jfdct.c). It reads 8x8 blocks of 8-bit samples from stdin until fewer than 64 bytes remain and writes for each block its 64 coefficients as 32-bit little-endian integers; trailing bytes are ignored. Built static with musl and gcc -O3 -fno-stack-protector (build.sh). A submission may, for example, keep the block in registers, or fuse the centering into the transform.",
   "namespace": "Benchmark.Task0004",
   "kind": "elf",
   "baseline": "baseline.elf",
-  "fuel": 10000000,
+  "fuel": 400000000,
   "heartbeat_budget": 4000000,
   "public_inputs": [
     {
-      "name": "plain",
+      "name": "empty",
       "argv": [
-        "jfdctint"
-      ]
-    },
-    {
-      "name": "noargs",
-      "argv": []
-    },
-    {
-      "name": "path",
-      "argv": [
-        "/usr/bin/jfdctint",
-        "x",
-        "y"
+        "jfdct"
       ],
-      "stdin": "ignored\n"
+      "stdin": ""
+    },
+    {
+      "name": "short",
+      "argv": [
+        "jfdct"
+      ],
+      "stdin": "less than one block\n"
+    },
+    {
+      "name": "one",
+      "argv": [
+        "jfdct"
+      ],
+      "stdin_random": 64,
+      "seed": 1
+    },
+    {
+      "name": "trailing",
+      "argv": [
+        "jfdct",
+        "ignored"
+      ],
+      "stdin_random": 200,
+      "seed": 2
+    },
+    {
+      "name": "many",
+      "argv": [],
+      "stdin_random": 512,
+      "seed": 3
     }
   ],
   "hidden": {
     "max_files": 0,
-    "max_stdin": 100
+    "max_stdin": 512
   },
   "timing_inputs": [
     {
-      "name": "plain",
+      "name": "stdin64k",
       "argv": [
-        "jfdctint"
-      ]
+        "jfdct"
+      ],
+      "stdin_random": 65536,
+      "seed": 4
     }
   ]
 }
