@@ -26,7 +26,7 @@ partial def segs (P : Prog) (pfx : String) (K : Nat) (ss : SState) (i : Nat) (to
 def loopHead (ss0 : SState) : SState :=
   { ss0 with
     regs := (ss0.regs.set 11 (strJ.addK 1)).set 15 (Term.ofRef (.var 7)),
-    mem := ⟨ss0.reg 13, 8, Term.ofRef (.var 8)⟩ :: (dedup ss0.mem).tail,
+    mem := ⟨ss0.reg 13, 8, Term.ofRef (.var 8), none⟩ :: (dedup ss0.mem).tail,
     vi := argvVi,
     rf := [(strJ, stackTop - 2 ^ 22, stackTop - 1)] }
 

@@ -341,7 +341,9 @@ theorem Reaches.readStdin {c : Choices} {P : Prog} {ρ : Env} {ss : SState} {ipo
     Reaches c s w pos M (fun s' w' _ M' => w'.os = w.os ∧ w'.out = w.out ∧ w'.err = w.err ∧
       ((w.stdin = [] ∧ ∃ ρ', SymIO P ρ' (ss.afterCallIn 0 0) ipos s' w' M') ∨
        (w.stdin ≠ [] ∧ ∃ ρ', SymIO P ρ' (ss.afterRead ipos hi)
-          (ipos.add (Term.ofRef (.var ss.vi.length))) s' w' M'))) := by
+          (ipos.add (Term.ofRef (.var ss.vi.length))) s' w' M' ∧
+          w'.stdin = w.stdin.drop (ρ'.var ss.vi.length).toNat ∧ 1 ≤ (ρ'.var ss.vi.length).toNat ∧
+          ∀ j, inByte8 (gam ρ' []) j = inByte8 (gam ρ []) j))) := by
   obtain ⟨⟨hrs, hrel, hM⟩, h0, h1, hiw, hst⟩ := h
   simp only [readOk, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hok
   obtain ⟨⟨⟨⟨⟨⟨⟨h17, h10⟩, hcnt⟩, hacc⟩, hip⟩, hv⟩, hipav⟩, hav⟩ := hok
@@ -414,6 +416,7 @@ theorem Reaches.readStdin {c : Choices} {P : Prog} {ρ : Env} {ss : SState} {ipo
       intro vs vs' j; rw [← hρ']; exact inByte8_subst hv vs vs' j
     have hpos : ∀ vs, ipos.eval (gam ρ' vs) = ipos.eval (gam ρ []) := by
       intro vs; rw [← hρ']; exact eval_subst_wf0 hiw hipav vs
+    refine ⟨?_, by rw [hvar, hxn], by rw [hvar, hxn]; omega, fun j => hin [] [] j⟩
     have hs1 := setX_mem s 10 (BitVec.ofInt 64 n)
     have hm1 : evalMem (ss.afterCall.Γ ρ') ρ.mem ss.mem = M.read := by
       have := hr1.mem; rw [hs1, hM] at this
@@ -533,7 +536,7 @@ theorem Reaches.writeStdout {c : Choices} {P : Prog} {ρ : Env} {ss : SState} {i
     (h : SymIO P ρ ss ipos s w M) (hs : symStep P ss = .ecall) (hok : writeOk P ss k = true)
     (hr : readOut P ss.vi ss.mem (ss.reg 11) k ss.defs = some (ts, d'))
     (hwf : (ss.afterWrite k d').wf = true) :
-    Reaches c s w pos M (fun s' w' pos' M' => w'.os = w.os ∧ w'.err = w.err ∧
+    Reaches c s w pos M (fun s' w' pos' M' => w'.os = w.os ∧ w'.err = w.err ∧ w'.stdin = w.stdin ∧
       w'.out = w.out ++ ts.map (fun t => (t.eval ((ss.afterWrite k d').Γ ρ)).toNat.toUInt8) ∧
       SymIO P ρ (ss.afterWrite k d') ipos s' w' M') := by
   obtain ⟨⟨hrs, hrel, hM⟩, h0, h1, hiw, hst⟩ := h
@@ -552,7 +555,7 @@ theorem Reaches.writeStdout {c : Choices} {P : Prog} {ρ : Env} {ss : SState} {i
   have hsys := doSyscall_write_stdout (c := c) (pos := pos) e17 hfd h1 hreg hM
   have wp := SState.wf_parts hrel.wf
   obtain ⟨g, hl, hwt, he⟩ := readOut_sound hrel.known hrel.env wp.mem (SState.reg_wf hrel.wf 11) k ts d' hr
-  refine ⟨1, _, _, _, _, fun fuel => runIO_ecall hw hst' hsys, rfl, rfl, ?_, ?_⟩
+  refine ⟨1, _, _, _, _, fun fuel => runIO_ecall hw hst' hsys, rfl, rfl, rfl, ?_, ?_⟩
   · simp only [hk12]
     congr 1
     apply List.ext_getElem (by simp [hl])
