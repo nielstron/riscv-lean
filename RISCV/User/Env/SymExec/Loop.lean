@@ -168,4 +168,273 @@ theorem SymIO.specialize {P : Prog} {ρ : Env} {ss : SState} {ipos : Term} {s : 
   · intro i hi
     rw [hst i hi, Term.subst_eval, substΓ_self hu hv]
 
+/-! ## Normalizing the memory -/
+
+/-- the state with its memory normalized: covered writes dropped, input blocks merged -/
+def SState.normMem (ss : SState) : SState := { ss with mem := mergeBlks ss.vi ss.defs (dedup ss.mem) }
+
+theorem SymIO.normMem {P : Prog} {ρ : Env} {ss : SState} {ipos : Term} {s : State} {w : World}
+    {M : Mem} (h : SymIO P ρ ss ipos s w M) (hwf : ss.normMem.wf = true) :
+    SymIO P ρ ss.normMem ipos s w M := by
+  obtain ⟨⟨hrs, hrel, hM⟩, h0, h1, hiw, hst⟩ := h
+  refine ⟨⟨hrs, ?_, hM⟩, h0, h1, hiw, hst⟩
+  have := Rel.modify (ss' := ss.normMem) (X := s.mem) hrel hwf hrel.env rfl rfl rfl rfl rfl
+    (fun f hf => hrel.facts f hf)
+    (by rw [hrel.mem]; exact (by
+      show evalMem (ss.Γ ρ) ρ.mem ss.mem = evalMem (ss.Γ ρ) ρ.mem (mergeBlks ss.vi ss.defs (dedup ss.mem))
+      rw [mergeBlks_eval (Γ := ss.Γ ρ) (boundsOk ρ ss.vi ss.defs hrel.env), dedup_eval]))
+  exact this
+
+/-! ## Ranges from branch facts -/
+
+def lowerTo (R : Nat × Nat) (c : Nat) : Nat × Nat := (R.1, if R.2 ≤ c - 1 then R.2 else c - 1)
+def raiseTo (R : Nat × Nat) (c : Nat) : Nat × Nat := (if c ≤ R.1 then R.1 else c, R.2)
+
+/-- `R` narrowed by the fact `f` comparing `u` with a constant; a signed comparison only when
+`u` lies below `2^63` (`sgn`) -/
+def factBound (u : Term) (sgn : Bool) (R : Nat × Nat) (f : Fact) : Nat × Nat :=
+  if f.a.same u then
+    match f.b.asConst with
+    | some c =>
+      let lt := lowerTo R c.toNat
+      let ge := raiseTo R c.toNat
+      let s : Bool := sgn && decide (c.toNat < 2 ^ 63)
+      match f.op, f.res with
+      | .bltu, true => lt | .bgeu, false => lt
+      | .bltu, false => ge | .bgeu, true => ge
+      | .blt, true => if s then lt else R
+      | .bge, false => if s then lt else R
+      | .blt, false => if s then ge else R
+      | .bge, true => if s then ge else R
+      | _, _ => R
+    | none => R
+  else R
+
+theorem slt_of_small {x y : BitVec 64} (hx : x.toNat < 2 ^ 63) (hy : y.toNat < 2 ^ 63) :
+    x.slt y = decide (x.toNat < y.toNat) := by
+  have ex : x.toInt = x.toNat := by rw [BitVec.toInt_eq_toNat_cond, if_pos (by omega)]
+  have ey : y.toInt = y.toNat := by rw [BitVec.toInt_eq_toNat_cond, if_pos (by omega)]
+  simp only [BitVec.slt, ex, ey]
+  simp
+
+theorem factBound_sound {u : Term} {sgn : Bool} {R : Nat × Nat} {f : Fact} {Γ : Ref → BitVec 64}
+    (hx : R.1 ≤ (u.eval Γ).toNat ∧ (u.eval Γ).toNat ≤ R.2) (hs : sgn = true → (u.eval Γ).toNat < 2 ^ 63)
+    (hf : evalBranch f.op (f.a.eval Γ) (f.b.eval Γ) = f.res) :
+    (factBound u sgn R f).1 ≤ (u.eval Γ).toNat ∧ (u.eval Γ).toNat ≤ (factBound u sgn R f).2 := by
+  obtain ⟨op, a, b, res⟩ := f
+  unfold factBound
+  dsimp only at hf ⊢
+  split
+  · rename_i hsame
+    split
+    · rename_i c hc
+      rw [Term.same_eval hsame, Term.eval_of_asConst hc] at hf
+      generalize u.eval Γ = X at *
+      have sl : sgn && decide (c.toNat < 2 ^ 63) = true → X.slt c = decide (X.toNat < c.toNat) := by
+        intro h'
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at h'
+        exact slt_of_small (hs h'.1) h'.2
+      cases op <;> cases res <;> dsimp only <;>
+        simp only [evalBranch, BitVec.ult, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not,
+          beq_iff_eq, bne_iff_ne] at hf
+      all_goals first
+        | exact hx
+        | (simp only [lowerTo, raiseTo]
+           try simp only [Bool.not_eq_false', Bool.not_eq_eq_eq_not, Bool.not_false, Bool.not_true,
+             decide_eq_true_eq, decide_eq_false_iff_not] at hf
+           (try split) <;> refine ⟨?_, ?_⟩ <;> omega)
+        | (split
+           · rename_i h'
+             try simp only [Bool.not_eq_false', Bool.not_eq_eq_eq_not, Bool.not_false, Bool.not_true] at hf
+             rw [sl (by simpa using h')] at hf
+             simp only [lowerTo, raiseTo]
+             try simp only [decide_eq_true_eq, decide_eq_false_iff_not] at hf
+             (try split) <;> refine ⟨?_, ?_⟩ <;> omega
+           · exact hx)
+    · exact hx
+  · exact hx
+
+/-- `R` narrowed by a fact `b ≤ a` (unsigned) when `u = b - a + k`: then `u = k - (a - b)` -/
+def diffBound (vi : List VarInfo) (defs : List Def) (u : Term) (R : Nat × Nat) (f : Fact) : Nat × Nat :=
+  if (f.op == .bltu && !f.res) || (f.op == .bgeu && f.res) then
+    match (u.sub (f.b.sub f.a)).asConst, uRange vi defs f.a, uRange vi defs f.b with
+    | some k, some (_, ahi), some (blo, _) =>
+      if ahi - blo ≤ k.toNat then
+        (if k.toNat - (ahi - blo) ≤ R.1 then R.1 else k.toNat - (ahi - blo), if R.2 ≤ k.toNat then R.2 else k.toNat)
+      else R
+    | _, _, _ => R
+  else R
+
+theorem diff_toNat {U A B K : BitVec 64} (h : U - (B - A) = K) (hba : B.toNat ≤ A.toNat)
+    (hd : A.toNat - B.toNat ≤ K.toNat) : U.toNat = K.toNat - (A.toNat - B.toNat) := by
+  bv_omega
+
+theorem diffBound_sound {vi : List VarInfo} {defs : List Def} {u : Term} {R : Nat × Nat} {f : Fact}
+    {Γ : Ref → BitVec 64} (hb : BoundsOk vi defs Γ)
+    (hx : R.1 ≤ (u.eval Γ).toNat ∧ (u.eval Γ).toNat ≤ R.2)
+    (hf : evalBranch f.op (f.a.eval Γ) (f.b.eval Γ) = f.res) :
+    (diffBound vi defs u R f).1 ≤ (u.eval Γ).toNat ∧ (u.eval Γ).toNat ≤ (diffBound vi defs u R f).2 := by
+  have ur : ∀ t : Term, ∀ lo hi, uRange vi defs t = some (lo, hi) →
+      lo ≤ (t.eval Γ).toNat ∧ (t.eval Γ).toNat ≤ hi := by
+    intro t lo hi ht
+    unfold uRange at ht
+    split at ht
+    · rename_i x hx; cases ht; rw [Term.eval_of_asConst hx]; omega
+    · exact natRange_sound hb ht
+  unfold diffBound
+  split
+  · rename_i hop
+    have hle : (f.b.eval Γ).toNat ≤ (f.a.eval Γ).toNat := by
+      obtain ⟨op, a, b, res⟩ := f
+      simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hop
+      dsimp only at hf ⊢
+      rcases hop with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+        simp [evalBranch, BitVec.ult] at hf <;> omega
+    split
+    · rename_i k alo ahi blo bhi hk ha hb'
+      have ⟨_, ha2⟩ := ur _ _ _ ha
+      have ⟨hb1, _⟩ := ur _ _ _ hb'
+      have ek := Term.eval_of_asConst hk Γ
+      simp only [Term.eval_sub] at ek
+      split
+      · rename_i hd
+        have e := diff_toNat ek hle (by omega)
+        dsimp only
+        constructor <;> (try split) <;> omega
+      · exact hx
+    · exact hx
+  · exact hx
+
+/-- bounds of the value of `u` read as a natural number, narrowed by the facts -/
+def factRange (vi : List VarInfo) (defs : List Def) (facts : List Fact) (u : Term) : Option (Nat × Nat) :=
+  (uRange vi defs u).map fun R =>
+    facts.foldl (fun R0 f => diffBound vi defs u (factBound u (decide (R.2 < 2 ^ 63)) R0 f) f) R
+
+theorem foldl_factBound {vi : List VarInfo} {defs : List Def} {u : Term} {sgn : Bool}
+    {Γ : Ref → BitVec 64} (hb : BoundsOk vi defs Γ) (hs : sgn = true → (u.eval Γ).toNat < 2 ^ 63) :
+    ∀ (facts : List Fact) (R : Nat × Nat), (∀ f ∈ facts, evalBranch f.op (f.a.eval Γ) (f.b.eval Γ) = f.res) →
+      R.1 ≤ (u.eval Γ).toNat ∧ (u.eval Γ).toNat ≤ R.2 →
+      let R' := facts.foldl (fun R f => diffBound vi defs u (factBound u sgn R f) f) R
+      R'.1 ≤ (u.eval Γ).toNat ∧ (u.eval Γ).toNat ≤ R'.2
+  | [], _, _, hx => hx
+  | f :: fs, R, hf, hx =>
+    have h1 := hf f (List.mem_cons_self ..)
+    foldl_factBound hb hs fs _ (fun g hg => hf g (List.mem_cons_of_mem _ hg))
+      (diffBound_sound hb (factBound_sound hx hs h1) h1)
+
+theorem factRange_sound {vi : List VarInfo} {defs : List Def} {facts : List Fact} {Γ : Ref → BitVec 64}
+    (hb : BoundsOk vi defs Γ) (hf : ∀ f ∈ facts, evalBranch f.op (f.a.eval Γ) (f.b.eval Γ) = f.res)
+    {u : Term} {lo hi : Nat} (h : factRange vi defs facts u = some (lo, hi)) :
+    lo ≤ (u.eval Γ).toNat ∧ (u.eval Γ).toNat ≤ hi := by
+  unfold factRange at h
+  cases hu : uRange vi defs u with
+  | none => rw [hu] at h; cases h
+  | some R =>
+    rw [hu] at h
+    simp only [Option.map_some, Option.some.injEq] at h
+    have hR : R.1 ≤ (u.eval Γ).toNat ∧ (u.eval Γ).toNat ≤ R.2 := by
+      unfold uRange at hu
+      split at hu
+      · rename_i x hx; cases hu; rw [Term.eval_of_asConst hx]; omega
+      · exact natRange_sound hb hu
+    have := foldl_factBound (sgn := decide (R.2 < 2 ^ 63)) hb
+      (fun e => by simp only [decide_eq_true_eq] at e; omega) facts R hf hR
+    simp only [h] at this
+    exact this
+
+/-- the values `F` gives to the variables of `ssT` lie in their ranges, by the ranges and facts
+of `ss` -/
+def envFits (ss ssT : SState) (F : List (Nat × Term)) : Bool :=
+  F.all fun p => match ssT.vi[p.1]? with
+    | some v => match factRange ss.vi ss.defs ss.facts p.2 with
+      | some (lo, hi) => decide (v.lo ≤ lo) && decide (hi ≤ v.hi) && v.al == 1
+      | none => false
+    | none => true
+
+def rfFits (ss ssT : SState) (F : List (Nat × Term)) : Bool :=
+  ssT.rf.all fun f =>
+    ss.rf.any (fun g => g.1.same (f.1.subst F) && decide (f.2.1 ≤ g.2.1) && decide (g.2.2 ≤ f.2.2)) ||
+    match factRange ss.vi ss.defs ss.facts (f.1.subst F) with
+    | some (lo, hi) => decide (f.2.1 ≤ lo) && decide (hi ≤ f.2.2)
+    | none => false
+
+theorem lookupF_mem {F : List (Nat × Term)} {i : Nat} {u : Term} (h : lookupF F i = some u) : (i, u) ∈ F := by
+  unfold lookupF at h
+  induction F with
+  | nil => cases h
+  | cons p F ih =>
+    obtain ⟨j, t⟩ := p
+    simp only [List.lookup] at h
+    by_cases e : i = j
+    · subst e; simp only [beq_self_eq_true] at h; cases h; exact List.mem_cons_self ..
+    · have : (i == j) = false := by simp [e]
+      rw [this] at h
+      exact List.mem_cons_of_mem _ (ih h)
+
+theorem Rel.envFits {P : Prog} {ρ : Env} {ss : SState} {s : State} (h : Rel P ρ ss s) {ssT : SState}
+    {F : List (Nat × Term)} (hok : envFits ss ssT F = true) :
+    ∀ i u v, lookupF F i = some u → ssT.vi[i]? = some v →
+      v.lo ≤ (u.eval (ss.Γ ρ)).toNat ∧ (u.eval (ss.Γ ρ)).toNat ≤ v.hi ∧ (u.eval (ss.Γ ρ)).toNat % v.al = 0 := by
+  intro i u v hl hv
+  have := List.all_eq_true.mp hok _ (lookupF_mem hl)
+  dsimp only at this
+  rw [hv] at this
+  dsimp only at this
+  split at this
+  · rename_i lo hi hr
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at this
+    have hr' : lo ≤ (u.eval (ss.Γ ρ)).toNat ∧ (u.eval (ss.Γ ρ)).toNat ≤ hi :=
+      factRange_sound (boundsOk ρ ss.vi ss.defs h.env) h.facts hr
+    refine ⟨by omega, by omega, ?_⟩
+    rw [this.2]; exact Nat.mod_one _
+  · cases this
+
+theorem Rel.rfFits {P : Prog} {ρ : Env} {ss : SState} {s : State} (h : Rel P ρ ss s) {ssT : SState}
+    {F : List (Nat × Term)} (hok : rfFits ss ssT F = true) :
+    ∀ f ∈ ssT.rf, f.2.1 ≤ ((f.1.subst F).eval (ss.Γ ρ)).toNat ∧ ((f.1.subst F).eval (ss.Γ ρ)).toNat ≤ f.2.2 := by
+  intro f hf
+  have := List.all_eq_true.mp hok f hf
+  simp only [Bool.or_eq_true, List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq] at this
+  rcases this with ⟨g, hg, ⟨hs, h1⟩, h2⟩ | this
+  · have := h.rf g hg
+    rw [← Term.same_eval hs]
+    omega
+  split at this
+  · rename_i lo hi hr
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at this
+    have hr' : lo ≤ ((f.1.subst F).eval (ss.Γ ρ)).toNat ∧ ((f.1.subst F).eval (ss.Γ ρ)).toNat ≤ hi :=
+      factRange_sound (boundsOk ρ ss.vi ss.defs h.env) h.facts hr
+    omega
+  · cases this
+
+/-! ## A variable fixed by the facts -/
+
+/-- the term equal to variable `v` when `T` equals `c`: `c - (T - v)` -/
+def pinTerm (T : Term) (c : BitVec 64) (v : Nat) : Term :=
+  (Term.const c).sub (T.sub (Term.ofRef (.var v)))
+
+/-- the facts fix `T` to `c`, so `v` may be replaced by `pinTerm T c v` -/
+def pinOk (ss : SState) (ipos : Term) (v : Nat) (T : Term) (c : BitVec 64) : Bool :=
+  factRange ss.vi ss.defs ss.facts T == some (c.toNat, c.toNat) && specOk ss v (pinTerm T c v) &&
+  (ipos.subst [(v, pinTerm T c v)]).wf 0
+
+theorem SymIO.pin {P : Prog} {ρ : Env} {ss : SState} {ipos : Term} {s : State} {w : World}
+    {M : Mem} (h : SymIO P ρ ss ipos s w M) {v : Nat} {T : Term} {c : BitVec 64}
+    (hok : pinOk ss ipos v T c = true) :
+    SymIO P ρ (ss.substV [(v, pinTerm T c v)]) (ipos.subst [(v, pinTerm T c v)]) s w M := by
+  simp only [pinOk, Bool.and_eq_true, beq_iff_eq] at hok
+  obtain ⟨⟨hr, hs⟩, hw⟩ := hok
+  have hrel := h.1.2.1
+  have hT := factRange_sound (Γ := ss.Γ ρ) (boundsOk ρ ss.vi ss.defs hrel.env) hrel.facts hr
+  have hT' : T.eval (ss.Γ ρ) = c := BitVec.eq_of_toNat_eq (by omega)
+  have hu : (pinTerm T c v).wf 0 = true := by
+    simp only [specOk, Bool.and_eq_true] at hs; exact hs.1.2
+  refine h.specialize hs hw ?_
+  rw [← Term.eval_wf0 hu ρ (vals ρ ss.defs)]
+  show _ = (pinTerm T c v).eval (ss.Γ ρ)
+  simp only [pinTerm, Term.eval_sub, Term.eval_const, Term.eval_ofRef, hT']
+  show ρ.var v = _
+  rw [show ss.Γ ρ (.var v) = ρ.var v from rfl]
+  bv_omega
+
 end RV64.User.Env.SymExec

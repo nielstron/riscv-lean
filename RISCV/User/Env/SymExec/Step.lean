@@ -56,6 +56,21 @@ def SState.wf (ss : SState) : Bool :=
 
 /-! ## Deciding things -/
 
+/-- bounds of the value of `t` read as a natural number -/
+def uRange (vi : List VarInfo) (defs : List Def) (t : Term) : Option (Nat × Nat) :=
+  match t.asConst with
+  | some x => some (x.toNat, x.toNat)
+  | none => natRange vi defs t
+
+/-- `e` if the first range lies below the second, `!e` if above; for a signed comparison
+(`sgn`), only when both lie below `2^63`, where signed and unsigned agree -/
+def cmpRange (A B : Option (Nat × Nat)) (e sgn : Bool) : Option Bool :=
+  match A, B with
+  | some (al, ah), some (bl, bh) =>
+    if sgn && !(decide (ah < 2 ^ 63) && decide (bh < 2 ^ 63)) then none
+    else if ah < bl then some e else if bh ≤ al then some (!e) else none
+  | _, _ => none
+
 /-- The value of `evalBranch op a b`, if the executor can tell. -/
 def decideBranch (vi : List VarInfo) (defs : List Def) (facts : List Fact) (op : BrOp) (a b : Term) :
     Option Bool :=
@@ -75,16 +90,10 @@ def decideBranch (vi : List VarInfo) (defs : List Def) (facts : List Fact) (op :
           let R := termRange vi defs d
           let q := R.1 / 2 ^ 64
           if R.2 < (q + 1) * 2 ^ 64 ∧ q * 2 ^ 64 < R.1 then some (op == .bne) else none
-      | .bltu | .bgeu =>
-        -- both in `[0, 2^64)` and their ranges apart
-        let A := termRange vi defs a
-        let B := termRange vi defs b
-        if 0 ≤ A.1 ∧ A.2 < 2 ^ 64 ∧ 0 ≤ B.1 ∧ B.2 < 2 ^ 64 then
-          if A.2 < B.1 then some (op == .bltu)
-          else if B.2 ≤ A.1 then some (op == .bgeu)
-          else none
-        else none
-      | _ => none
+      | .bltu => cmpRange (uRange vi defs a) (uRange vi defs b) true false
+      | .bgeu => cmpRange (uRange vi defs a) (uRange vi defs b) false false
+      | .blt => cmpRange (uRange vi defs a) (uRange vi defs b) true true
+      | .bge => cmpRange (uRange vi defs a) (uRange vi defs b) false true
 
 /-- The access of `n` bytes at `a` lies in a region with permission `perm`: by the ranges of the
 variables, or by a range fact on a term that `a` exceeds by a constant. -/

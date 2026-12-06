@@ -333,6 +333,11 @@ def below (vi : List VarInfo) (defs : List Def) (t : Term) (b : Nat) : Bool :=
   let R := termRange vi defs t
   decide (0 ≤ R.1 ∧ R.2 < 2 ^ b)
 
+/-- The term's value lies in `[-2^31, 2^31)` (modulo `2^64`). -/
+def fits32 (vi : List VarInfo) (defs : List Def) (t : Term) : Bool :=
+  let R := termRange vi defs t
+  decide (-2 ^ 31 ≤ R.1 ∧ R.2 < 2 ^ 31)
+
 /-- A definition whose value is a linear term, by the ranges: extending or truncating a value that
 fits, 32-bit arithmetic that does not overflow. -/
 def simplify (vi : List VarInfo) (defs : List Def) : Def → Option Term
@@ -340,9 +345,9 @@ def simplify (vi : List VarInfo) (defs : List Def) : Def → Option Term
   | .sext bits a => if 0 < bits && bits ≤ 64 && below vi defs a (bits - 1) then some a else none
   | .opImm .addiw imm a =>
     let t := a.addK (imm.signExtend 64)
-    if below vi defs t 31 then some t else none
-  | .op .addw a b => let t := a.add b; if below vi defs t 31 then some t else none
-  | .op .subw a b => let t := a.sub b; if below vi defs t 31 then some t else none
+    if fits32 vi defs t then some t else none
+  | .op .addw a b => let t := a.add b; if fits32 vi defs t then some t else none
+  | .op .subw a b => let t := a.sub b; if fits32 vi defs t then some t else none
   | _ => none
 
 /-- `alloc`, with the simplifications of `simplify`. -/
@@ -383,6 +388,36 @@ theorem sext32_low {x : BitVec 64} (h : x.toNat < 2 ^ 31) : (x.extractLsb' 0 32)
     apply BitVec.eq_of_toNat_eq; simp [BitVec.extractLsb'_toNat]
   rw [e]; exact signExtend_setWidth_of_lt (by decide) h
 
+theorem sext_setWidth32_fits {x : BitVec 64} (h : x.toNat < 2 ^ 31 ∨ 2 ^ 64 - 2 ^ 31 ≤ x.toNat) :
+    (x.setWidth 32).signExtend 64 = x := by
+  rcases h with h | h
+  · exact signExtend_setWidth_of_lt (by decide) h
+  · apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_signExtend, BitVec.msb_eq_decide, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+    have hl := x.isLt
+    have hm : x.toNat % 2 ^ 32 = x.toNat - (2 ^ 64 - 2 ^ 32) := by omega
+    rw [hm, Nat.mod_eq_of_lt (by omega)]
+    rw [if_pos (by simp only [decide_eq_true_eq]; omega)]
+    omega
+
+theorem sext32_fits {x : BitVec 64} (h : x.toNat < 2 ^ 31 ∨ 2 ^ 64 - 2 ^ 31 ≤ x.toNat) :
+    (x.extractLsb' 0 32).signExtend 64 = x := by
+  have e : x.extractLsb' 0 32 = x.setWidth 32 := by
+    apply BitVec.eq_of_toNat_eq; simp [BitVec.extractLsb'_toNat]
+  rw [e]; exact sext_setWidth32_fits h
+
+theorem fits32_sound {vi : List VarInfo} {defs : List Def} {Γ : Ref → BitVec 64}
+    (hb : BoundsOk vi defs Γ) {t : Term} (h : fits32 vi defs t = true) :
+    (t.eval Γ).toNat < 2 ^ 31 ∨ 2 ^ 64 - 2 ^ 31 ≤ (t.eval Γ).toNat := by
+  simp only [fits32, decide_eq_true_eq] at h
+  have hr := termRange_sound hb t
+  have e := toNat_eval Γ t
+  have hl := (t.eval Γ).isLt
+  generalize t.ival Γ = I at *
+  generalize termRange vi defs t = R at *
+  generalize (t.eval Γ).toNat = x at *
+  omega
+
 theorem extractLsb'_sub32 (x y : BitVec 64) :
     (x - y).extractLsb' 0 32 = x.extractLsb' 0 32 - y.extractLsb' 0 32 := by
   apply BitVec.eq_of_toNat_eq
@@ -418,29 +453,29 @@ theorem simplify_sound {vi : List VarInfo} {defs : List Def} {Γ : Ref → BitVe
     split at h
     · rename_i hc
       cases h
-      have := below_sound hb (by decide) hc
+      have := fits32_sound hb hc
       simp only [Def.eval, evalOpImm, RV64.addiw, Term.eval_addK] at this ⊢
       rw [show BitVec.signExtend 64 imm + Term.eval Γ a = Term.eval Γ a + BitVec.signExtend 64 imm by
         grind]
-      exact (signExtend_setWidth_of_lt (by decide) this).symm
+      exact (sext_setWidth32_fits this).symm
     · cases h
   · rename_i a b
     split at h
     · rename_i hc
       cases h
-      have := below_sound hb (by decide) hc
+      have := fits32_sound hb hc
       simp only [Term.eval_add] at this
       simp only [Def.eval, evalOp, RV64.addw, Term.eval_add, BitVec.add_eq]
-      rw [← BitVec.extractLsb'_add (by decide), sext32_low this]
+      rw [← BitVec.extractLsb'_add (by decide), sext32_fits this]
     · cases h
   · rename_i a b
     split at h
     · rename_i hc
       cases h
-      have := below_sound hb (by decide) hc
+      have := fits32_sound hb hc
       simp only [Term.eval_sub] at this
       simp only [Def.eval, evalOp, RV64.subw, Term.eval_sub, BitVec.sub_eq]
-      rw [← extractLsb'_sub32, sext32_low this]
+      rw [← extractLsb'_sub32, sext32_fits this]
     · cases h
   · cases h
 

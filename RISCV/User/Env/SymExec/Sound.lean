@@ -157,37 +157,62 @@ theorem decideBranch_sound {vi : List VarInfo} {defs : List Def} {facts : List F
           omega
         simp [hne]
       · cases he
-  -- unsigned comparisons: both ranges in `[0, 2^64)` and apart
-  have ltcase : ∀ (e : Bool), (if 0 ≤ (termRange vi defs a).1 ∧ (termRange vi defs a).2 < 2 ^ 64 ∧
-        0 ≤ (termRange vi defs b).1 ∧ (termRange vi defs b).2 < 2 ^ 64 then
-      if (termRange vi defs a).2 < (termRange vi defs b).1 then some e
-      else if (termRange vi defs b).2 ≤ (termRange vi defs a).1 then some (!e) else none
-      else none) = some res → res = if (a.eval Γ).toNat < (b.eval Γ).toNat then e else !e := by
-    intro e he
+  -- comparisons: the ranges apart
+  have ur : ∀ t : Term, ∀ lo hi, uRange vi defs t = some (lo, hi) →
+      lo ≤ (t.eval Γ).toNat ∧ (t.eval Γ).toNat ≤ hi := by
+    intro t lo hi ht
+    unfold uRange at ht
+    split at ht
+    · rename_i x hx; cases ht; rw [Term.eval_of_asConst hx]; omega
+    · exact natRange_sound hb ht
+  have ltcase : ∀ (e sgn : Bool), cmpRange (uRange vi defs a) (uRange vi defs b) e sgn = some res →
+      (res = if (a.eval Γ).toNat < (b.eval Γ).toNat then e else !e) ∧
+      (sgn = true → (a.eval Γ).toNat < 2 ^ 63 ∧ (b.eval Γ).toNat < 2 ^ 63) := by
+    intro e sgn he
+    unfold cmpRange at he
     split at he
-    · rename_i hr
-      have hA := termRange_sound hb a
-      have hB := termRange_sound hb b
-      have ea := toNat_eval_of_range hA hr.1 (by omega)
-      have eb := toNat_eval_of_range hB hr.2.2.1 (by omega)
+    · rename_i al ah bl bh hA hB
+      have hA' := ur a al ah hA
+      have hB' := ur b bl bh hB
       split at he
       · cases he
-        have : (a.eval Γ).toNat < (b.eval Γ).toNat := by omega
-        simp [this]
-      · split at he
+      · rename_i hs
+        have hsg : sgn = true → (a.eval Γ).toNat < 2 ^ 63 ∧ (b.eval Γ).toNat < 2 ^ 63 := by
+          intro e1; subst e1
+          simp only [Bool.true_and, Bool.not_eq_true', Bool.not_eq_false, Bool.and_eq_true,
+            decide_eq_true_eq, not_and, Bool.not_eq_eq_eq_not, Bool.not_true] at hs
+          by_cases c : ah < 2 ^ 63
+          · have := hs; simp [c] at this; omega
+          · simp [c] at hs
+        split at he
         · cases he
-          have : ¬ (a.eval Γ).toNat < (b.eval Γ).toNat := by omega
-          simp [this]
-        · cases he
+          have : (a.eval Γ).toNat < (b.eval Γ).toNat := by omega
+          exact ⟨by simp [this], hsg⟩
+        · split at he
+          · cases he
+            have : ¬ (a.eval Γ).toNat < (b.eval Γ).toNat := by omega
+            exact ⟨by simp [this], hsg⟩
+          · cases he
     · cases he
+  have slt_eq : ∀ x y : BitVec 64, x.toNat < 2 ^ 63 → y.toNat < 2 ^ 63 →
+      x.slt y = decide (x.toNat < y.toNat) := by
+    intro x y hx hy
+    have ex : x.toInt = x.toNat := by rw [BitVec.toInt_eq_toNat_cond, if_pos (by omega)]
+    have ey : y.toInt = y.toNat := by rw [BitVec.toInt_eq_toNat_cond, if_pos (by omega)]
+    simp only [BitVec.slt, ex, ey]
+    simp
   cases op
   · have := eqcase true h; subst this; by_cases e : a.eval Γ = b.eval Γ <;> simp [evalBranch, e]
   · have := eqcase false h; subst this; by_cases e : a.eval Γ = b.eval Γ <;> simp [evalBranch, e]
-  · cases h
-  · cases h
-  · have := ltcase true h; subst this
+  · have ⟨h1, h2⟩ := ltcase true true h; subst h1
+    have ⟨x1, x2⟩ := h2 rfl
+    by_cases e : (a.eval Γ).toNat < (b.eval Γ).toNat <;> simp [evalBranch, slt_eq _ _ x1 x2, e]
+  · have ⟨h1, h2⟩ := ltcase false true h; subst h1
+    have ⟨x1, x2⟩ := h2 rfl
+    by_cases e : (a.eval Γ).toNat < (b.eval Γ).toNat <;> simp [evalBranch, slt_eq _ _ x1 x2, e]
+  · have := (ltcase true false h).1; subst this
     by_cases e : (a.eval Γ).toNat < (b.eval Γ).toNat <;> simp [evalBranch, BitVec.ult, e]
-  · have := ltcase false h; subst this
+  · have := (ltcase false false h).1; subst this
     by_cases e : (a.eval Γ).toNat < (b.eval Γ).toNat <;> simp [evalBranch, BitVec.ult, e]
 
 /-! ## Access checks -/

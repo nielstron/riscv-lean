@@ -223,13 +223,32 @@ def mergeOk (vi : List VarInfo) (defs : List Def) (w w2 : Wr) : Option Wr :=
     | _, _, _ => none
   | _, _ => none
 
+/-- the bytes an entry may cover: `[addr, addr + foot)` -/
+def Wr.foot (vi : List VarInfo) (defs : List Def) (w : Wr) : Option Nat :=
+  match w.blk with
+  | none => some w.n
+  | some (len, _) => (natRange vi defs len).map (·.2)
+
+/-- the two entries cover no common byte -/
+def wrDisjoint (vi : List VarInfo) (defs : List Def) (w w2 : Wr) : Bool :=
+  match w.foot vi defs, w2.foot vi defs with
+  | some f, some f2 => relOf vi defs w.addr f w2.addr f2 == .disjoint
+  | _, _ => false
+
+/-- `w` moved down the list to the input block it continues, past entries it does not touch -/
+def sink (vi : List VarInfo) (defs : List Def) (w : Wr) : List Wr → Option (List Wr)
+  | [] => none
+  | w2 :: rest => match mergeOk vi defs w w2 with
+    | some w' => some (w' :: rest)
+    | none => if wrDisjoint vi defs w w2 then (sink vi defs w rest).map (w2 :: ·) else none
+
 def mergeBlks (vi : List VarInfo) (defs : List Def) : List Wr → List Wr
   | [] => []
-  | w :: ws => match mergeBlks vi defs ws with
-    | w2 :: rest => match mergeOk vi defs w w2 with
-      | some w' => w' :: rest
-      | none => w :: w2 :: rest
-    | [] => [w]
+  | w :: ws =>
+    let t := mergeBlks vi defs ws
+    match w.blk with
+    | some _ => (sink vi defs w t).getD (w :: t)
+    | none => w :: t
 
 theorem mergeOk_layer {vi : List VarInfo} {defs : List Def} {Γ : Ref → BitVec 64}
     (hb : BoundsOk vi defs Γ) {w w2 w' : Wr} (h : mergeOk vi defs w w2 = some w')
@@ -295,6 +314,70 @@ theorem mergeOk_layer {vi : List VarInfo} {defs : List Def} {Γ : Ref → BitVec
     · rw [hD, if_neg c1, if_neg (by omega), if_pos (by omega), if_pos (by omega)]
   · cases h
 
+theorem Wr.foot_covers {vi : List VarInfo} {defs : List Def} {Γ : Ref → BitVec 64}
+    (hb : BoundsOk vi defs Γ) {w : Wr} {f : Nat} (hf : w.foot vi defs = some f)
+    (m : BitVec 64 → BitVec 8) (b : BitVec 64) (hb' : f ≤ (b - w.addr.eval Γ).toNat) :
+    w.layer Γ m b = m b := by
+  unfold Wr.foot at hf
+  unfold Wr.layer
+  split
+  · rename_i e; rw [e] at hf; cases hf; rw [if_neg (by omega)]
+  · rename_i l o e
+    rw [e] at hf
+    simp only [Option.map_eq_some_iff] at hf
+    obtain ⟨⟨lo, hi⟩, hr, rfl⟩ := hf
+    have := (natRange_sound hb hr).2
+    rw [if_neg (by omega)]
+
+theorem Wr.layer_pt {Γ : Ref → BitVec 64} (w : Wr) {m m' : BitVec 64 → BitVec 8} {b : BitVec 64}
+    (h : m b = m' b) : w.layer Γ m b = w.layer Γ m' b := by
+  unfold Wr.layer; split <;> split <;> first | rfl | exact h
+
+theorem layer_comm {vi : List VarInfo} {defs : List Def} {Γ : Ref → BitVec 64}
+    (hb : BoundsOk vi defs Γ) {w w2 : Wr} (h : wrDisjoint vi defs w w2 = true)
+    (m : BitVec 64 → BitVec 8) : w.layer Γ (w2.layer Γ m) = w2.layer Γ (w.layer Γ m) := by
+  unfold wrDisjoint at h
+  cases hf : w.foot vi defs with
+  | none => rw [hf] at h; cases h
+  | some f =>
+  cases hf2 : w2.foot vi defs with
+  | none => rw [hf, hf2] at h; cases h
+  | some f2 =>
+  rw [hf, hf2] at h
+  simp only [beq_iff_eq] at h
+  have ⟨h1, h2⟩ := relOf_disjoint hb h
+  funext b
+  by_cases c : f ≤ (b - w.addr.eval Γ).toNat
+  · rw [Wr.foot_covers hb hf _ b c]
+    exact Wr.layer_pt _ (Wr.foot_covers hb hf m b c).symm
+  · have c2 : f2 ≤ (b - w2.addr.eval Γ).toNat := by
+      have e : b - w2.addr.eval Γ = (b - w.addr.eval Γ) + (w.addr.eval Γ - w2.addr.eval Γ) := by
+        bv_omega
+      rw [e, BitVec.toNat_add, Nat.mod_eq_of_lt (by omega)]
+      omega
+    rw [Wr.foot_covers hb hf2 _ b c2]
+    exact Wr.layer_pt _ (Wr.foot_covers hb hf2 m b c2)
+
+theorem sink_eval {vi : List VarInfo} {defs : List Def} {Γ : Ref → BitVec 64}
+    (hb : BoundsOk vi defs Γ) (m : BitVec 64 → BitVec 8) (w : Wr) :
+    ∀ ws ws', sink vi defs w ws = some ws' → w.layer Γ (evalMem Γ m ws) = evalMem Γ m ws'
+  | [], _, h => by cases h
+  | w2 :: rest, ws', h => by
+    simp only [sink] at h
+    split at h
+    · rename_i w' hm
+      cases h
+      rw [evalMem_cons', mergeOk_layer hb hm]; rfl
+    · split at h
+      · rename_i hd
+        cases hs : sink vi defs w rest with
+        | none => rw [hs] at h; cases h
+        | some r =>
+          rw [hs] at h
+          cases h
+          rw [evalMem_cons', layer_comm hb hd, sink_eval hb m w rest r hs]; rfl
+      · cases h
+
 theorem mergeBlks_eval {vi : List VarInfo} {defs : List Def} {Γ : Ref → BitVec 64}
     (hb : BoundsOk vi defs Γ) (m : BitVec 64 → BitVec 8) :
     ∀ ws, evalMem Γ m (mergeBlks vi defs ws) = evalMem Γ m ws
@@ -303,15 +386,12 @@ theorem mergeBlks_eval {vi : List VarInfo} {defs : List Def} {Γ : Ref → BitVe
     have ih := mergeBlks_eval hb m ws
     simp only [mergeBlks]
     split
-    · rename_i w2 rest e
-      rw [e] at ih
-      split
-      · rename_i w' hm
-        rw [evalMem_cons', ← mergeOk_layer hb hm, ← evalMem_cons', ih]; rfl
-      · exact congrArg (Wr.layer Γ w) ih
-    · rename_i e
-      rw [e] at ih
-      exact congrArg (Wr.layer Γ w) ih
+    · cases hs : sink vi defs w (mergeBlks vi defs ws) with
+      | none => simp only [Option.getD_none]; exact congrArg (Wr.layer Γ w) ih
+      | some r =>
+        simp only [Option.getD_some]
+        rw [← sink_eval hb m w _ r hs, ih]; rfl
+    · exact congrArg (Wr.layer Γ w) ih
 
 def Wr.subst (F : List (Nat × Term)) (w : Wr) : Wr :=
   ⟨w.addr.subst F, w.n, w.val.subst F, w.blk.map fun p => (p.1.subst F, p.2.subst F)⟩
