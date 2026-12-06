@@ -58,7 +58,7 @@ theorem flatMap_le64_get : ∀ (l : List Nat) (i k : Nat), i < l.length → k < 
 /-! ## Writes that agree with the memory -/
 
 def Agrees (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) (w : Wr) : Prop :=
-  ∀ k < w.n, m (w.addr.eval Γ + BitVec.ofNat 64 k) = (w.val.eval Γ).extractLsb' (8 * k) 8
+  w.blk = none ∧ ∀ k < w.n, m (w.addr.eval Γ + BitVec.ofNat 64 k) = (w.val.eval Γ).extractLsb' (8 * k) 8
 
 theorem evalMem_agree (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) :
     ∀ ws : List Wr, (∀ w ∈ ws, Agrees Γ m w) → evalMem Γ m ws = m
@@ -66,10 +66,11 @@ theorem evalMem_agree (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) :
   | w :: ws, h => by
     funext b
     have ih := evalMem_agree Γ m ws (fun w' hw' => h w' (List.mem_cons_of_mem _ hw'))
-    simp only [evalMem, ih]
+    have ⟨hk, hw⟩ := h w (List.mem_cons_self ..)
+    simp only [evalMem, ih, Wr.layer, hk]
     split
     · rename_i hb
-      have := h w (List.mem_cons_self ..) _ hb
+      have := hw _ hb
       rw [BitVec.ofNat_toNat, BitVec.setWidth_eq, show w.addr.eval Γ + (b - w.addr.eval Γ) = b by grind] at this
       exact this.symm
     · rfl

@@ -67,14 +67,19 @@ theorem read8_eq (s : State) (a : BitVec 64) : (s.read8 a).setWidth 64 = readLE 
 def wbytes (m : BitVec 64 → BitVec 8) (a v : BitVec 64) (n : Nat) : BitVec 64 → BitVec 8 := fun b =>
   if (b - a).toNat < n then v.extractLsb' (8 * (b - a).toNat) 8 else m b
 
-theorem evalMem_cons (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) (w : Wr) (ws : List Wr) :
-    evalMem Γ m (w :: ws) = wbytes (evalMem Γ m ws) (w.addr.eval Γ) (w.val.eval Γ) w.n := rfl
+theorem evalMem_cons (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) (w : Wr) (ws : List Wr)
+    (hk : w.blk = none) :
+    evalMem Γ m (w :: ws) = wbytes (evalMem Γ m ws) (w.addr.eval Γ) (w.val.eval Γ) w.n := by
+  funext b; simp only [evalMem, Wr.layer, hk, wbytes]
+
+theorem evalMem_cons' (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) (w : Wr) (ws : List Wr) :
+    evalMem Γ m (w :: ws) = w.layer Γ (evalMem Γ m ws) := rfl
 
 /-! ## Writes a later write covers -/
 
 /-- the writes of `ws` that the write of `n` bytes at `a` does not cover -/
 def pruneW (vi : List VarInfo) (defs : List Def) (a : Term) (n : Nat) (ws : List Wr) : List Wr :=
-  ws.filter fun w => match relOf vi defs w.addr w.n a n with
+  ws.filter fun w => w.blk.isSome || match relOf vi defs w.addr w.n a n with
     | .inside _ => false
     | _ => true
 
@@ -87,13 +92,16 @@ theorem evalMem_prune_out (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) 
     have ih := evalMem_prune_out Γ m vi defs a n hn b hb ws
     unfold pruneW at ih ⊢
     rw [List.filter_cons]
-    by_cases hc : (match relOf vi defs w.addr w.n a n with
+    by_cases hc : (w.blk.isSome || match relOf vi defs w.addr w.n a n with
         | .inside _ => false
         | _ => true) = true
-    · rw [if_pos hc, evalMem_cons, evalMem_cons]
-      simp only [wbytes]
-      rw [ih]
-    · rw [if_neg hc, evalMem_cons]
+    · rw [if_pos hc]
+      simp only [evalMem, Wr.layer]
+      split <;> rw [ih]
+    · rw [if_neg hc]
+      have hk : w.blk = none := by cases e : w.blk <;> simp_all
+      simp only [hk, Option.isSome_none, Bool.false_or] at hc
+      rw [evalMem_cons _ _ _ _ hk]
       simp only [wbytes]
       rw [ih]
       split

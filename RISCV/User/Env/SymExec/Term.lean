@@ -155,7 +155,18 @@ inductive Def
   | extract (off bits : Nat) (a : Term)
   /-- the low `bits` bits of `a`, sign-extended -/
   | sext (bits : Nat) (a : Term)
+  /-- byte `a` of the program's input (stdin): variable `inBase + a` (`inByte`) -/
+  | inb (a : Term)
   deriving DecidableEq, Repr, Inhabited
+
+/-- Input byte `i` is variable `inBase + i`: input bytes and the other variables never meet. -/
+def inBase : Nat := 2 ^ 32
+
+/-- input byte `i` as `Γ` gives it -/
+def inByte8 (Γ : Ref → BitVec 64) (i : Nat) : BitVec 8 := (Γ (.var (inBase + i))).setWidth 8
+
+/-- input byte `i`, zero-extended -/
+def inByte (Γ : Ref → BitVec 64) (i : Nat) : BitVec 64 := (inByte8 Γ i).setWidth 64
 
 def Def.eval (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) : Def → BitVec 64
   | .op o a b => evalOp o (a.eval Γ) (b.eval Γ)
@@ -166,6 +177,7 @@ def Def.eval (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) : Def → Bit
   | .load n a => readLE m (a.eval Γ) n
   | .extract off bits a => ((a.eval Γ) >>> off).setWidth bits |>.setWidth 64
   | .sext bits a => ((a.eval Γ).setWidth bits).signExtend 64
+  | .inb a => inByte Γ (a.eval Γ).toNat
 
 /-- The value of `d` if its arguments are constants and it does not read memory. -/
 def Def.evalConst (d : Def) : Option (BitVec 64) :=
@@ -179,6 +191,7 @@ def Def.evalConst (d : Def) : Option (BitVec 64) :=
   | .load _ _ => none
   | .extract off bits a => do pure (((← c a) >>> off).setWidth bits |>.setWidth 64)
   | .sext bits a => do pure (((← c a).setWidth bits).signExtend 64)
+  | .inb _ => none
 
 theorem Def.evalConst_eq {d : Def} {v : BitVec 64} (h : d.evalConst = some v)
     (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) : d.eval Γ m = v := by
@@ -226,7 +239,8 @@ def Term.wf (N : Nat) (t : Term) : Bool := t.ts.all fun p => p.1.wf N
 
 def Def.args : Def → List Term
   | .op _ a b => [a, b]
-  | .opImm _ _ a | .sh _ _ a | .shW _ _ a | .un _ a | .load _ a | .extract _ _ a | .sext _ a => [a]
+  | .opImm _ _ a | .sh _ _ a | .shW _ _ a | .un _ a | .load _ a | .extract _ _ a | .sext _ a
+  | .inb a => [a]
 
 def Def.wf (N : Nat) (d : Def) : Bool := d.args.all (·.wf N)
 
@@ -263,7 +277,7 @@ theorem Def.eval_append (ρ : Env) (vs ws : List (BitVec 64)) {d : Def} (h : d.w
     fun t ht => Term.eval_append ρ vs ws (h t ht)
   cases d <;> simp only [Def.args, List.mem_cons, forall_eq_or_imp,
     forall_eq, List.not_mem_nil, or_false] at h1 <;> simp only [Def.eval] <;>
-    (try rw [h1.1, h1.2]) <;> (try rw [h1])
+    (try rw [h1.1, h1.2]) <;> (try rw [h1]) <;> rfl
 
 theorem Term.wf_mono {N N' : Nat} {t : Term} (h : t.wf N) (hN : N ≤ N') : t.wf N' := by
   simp only [Term.wf, List.all_eq_true] at *

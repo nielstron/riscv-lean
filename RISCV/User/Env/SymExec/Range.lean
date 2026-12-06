@@ -29,6 +29,7 @@ def EnvOk (ρ : Env) (vi : List VarInfo) : Prop :=
 def Def.hiBound : Def → Nat
   | .load n _ => if n ≤ 8 then 2 ^ (8 * n) - 1 else 2 ^ 64 - 1
   | .extract _ bits _ => if bits ≤ 64 then 2 ^ bits - 1 else 2 ^ 64 - 1
+  | .inb _ => 255
   | _ => 2 ^ 64 - 1
 
 def refBounds (vi : List VarInfo) (defs : List Def) : Ref → Nat × Nat
@@ -137,6 +138,24 @@ theorem toNat_eval_of_range {Γ : Ref → BitVec 64} {t : Term} {L H : Int}
     ((t.eval Γ).toNat : Int) = t.ival Γ := by
   rw [toNat_eval, Int.emod_eq_of_lt (by omega) (by omega)]
 
+/-- Bounds of the value of `t`, when its range does not wrap. -/
+def natRange (vi : List VarInfo) (defs : List Def) (t : Term) : Option (Nat × Nat) :=
+  let R := termRange vi defs t
+  if 0 ≤ R.1 ∧ R.2 < 2 ^ 64 then some (R.1.toNat, R.2.toNat) else none
+
+theorem natRange_sound {vi : List VarInfo} {defs : List Def} {Γ : Ref → BitVec 64}
+    (hb : BoundsOk vi defs Γ) {t : Term} {lo hi : Nat} (h : natRange vi defs t = some (lo, hi)) :
+    lo ≤ (t.eval Γ).toNat ∧ (t.eval Γ).toNat ≤ hi := by
+  unfold natRange at h
+  dsimp only at h
+  split at h
+  · rename_i hc
+    injection h with h; injection h with h1 h2
+    have hr := termRange_sound hb t
+    have e := toNat_eval_of_range hr hc.1 hc.2
+    omega
+  · cases h
+
 theorem readLE_lt (m : BitVec 64 → BitVec 8) (a : BitVec 64) :
     ∀ n, n ≤ 8 → (readLE m a n).toNat < 2 ^ (8 * n)
   | 0, _ => by simp [readLE]
@@ -178,6 +197,12 @@ theorem Def.eval_le_hiBound (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8
         Nat.mod_le _ _
       omega
     · omega
+  | inb a =>
+    simp only [Def.hiBound, Def.eval, inByte, inByte8, BitVec.toNat_setWidth]
+    have := Nat.mod_lt ((Γ (.var (inBase + (a.eval Γ).toNat))).toNat) (show 0 < 2 ^ 8 by decide)
+    have : (Γ (.var (inBase + (a.eval Γ).toNat))).toNat % 2 ^ 8 % 2 ^ 64 ≤
+        (Γ (.var (inBase + (a.eval Γ).toNat))).toNat % 2 ^ 8 := Nat.mod_le _ _
+    omega
   | _ => simp only [Def.hiBound]; omega
 
 theorem vals_getD (ρ : Env) (defs : List Def) (j : Nat) :

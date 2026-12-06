@@ -42,7 +42,9 @@ theorem symStep_ecall {rs : List Region} (h : Rel P ρ ss s) (hrs : rs = P.regio
 /-- every term of `ss` (and of its definitions) avoids the variables of `F` -/
 def SState.avoids (ss : SState) (F : List (Nat × Term)) : Bool :=
   ss.defs.all (·.avoids F) && ss.regs.all (·.avoids F) &&
-  ss.mem.all (fun w => w.addr.avoids F && w.val.avoids F) &&
+  ss.mem.all (fun w => w.addr.avoids F && w.val.avoids F && match w.blk with
+    | none => true
+    | some (l, o) => l.avoids F && o.avoids F && F.all (·.1 < inBase)) &&
   ss.facts.all (fun f => f.a.avoids F && f.b.avoids F) && ss.al.all (·.avoids F) &&
   ss.rf.all (·.1.avoids F)
 
@@ -68,7 +70,7 @@ theorem lookupF_single_isNone (v i : Nat) (u : Term) : (lookupF [(v, u)] i).isNo
 
 theorem SState.avoids_single (ss : SState) (v : Nat) (u u' : Term) :
     ss.avoids [(v, u)] = ss.avoids [(v, u')] := by
-  simp only [SState.avoids, Term.avoids, Def.avoids, lookupF_single_isNone]
+  simp only [SState.avoids, Term.avoids, Def.avoids, lookupF_single_isNone, List.all_cons, List.all_nil]
 
 theorem Term.eval_avoids' {F : List (Nat × Term)} {Γ : Ref → BitVec 64} {ρ : Env} {t : Term}
     {defs : List Def} (hd : defs.all (·.avoids F) = true) (h : t.avoids F = true) :
@@ -146,8 +148,11 @@ theorem Rel.fresh (h : Rel P ρ ss s) (x : BitVec 64) (hav : ss.avoids [(ss.vi.l
     rw [h.mem]
     have : ss.afterCall.mem = ss.mem := by unfold SState.afterCall; exact SState.setReg_mem _ _ _
     rw [this]
-    have key : ∀ ws : List Wr, (∀ w ∈ ws, w.addr.avoids [(ss.vi.length, Term.const x)] = true ∧
-        w.val.avoids [(ss.vi.length, Term.const x)] = true) →
+    have key : ∀ ws : List Wr, (∀ w ∈ ws, (w.addr.avoids [(ss.vi.length, Term.const x)] = true ∧
+        w.val.avoids [(ss.vi.length, Term.const x)] = true) ∧ (match w.blk with
+          | none => true
+          | some (l, o) => l.avoids [(ss.vi.length, Term.const x)] && o.avoids [(ss.vi.length, Term.const x)] &&
+              [(ss.vi.length, Term.const x)].all (·.1 < inBase)) = true) →
         evalMem (ss.afterCall.Γ (ρ.subst [(ss.vi.length, Term.const x)] (ss.Γ ρ))) ρ.mem ws =
           evalMem (ss.Γ ρ) ρ.mem ws := by
       intro ws
@@ -156,8 +161,23 @@ theorem Rel.fresh (h : Rel P ρ ss s) (x : BitVec 64) (hav : ss.avoids [(ss.vi.l
       | cons w ws ih =>
         intro hw
         have h1 := hw w (List.mem_cons_self ..)
-        rw [evalMem_cons, evalMem_cons, ih (fun w' h' => hw w' (List.mem_cons_of_mem _ h')),
-          ev _ h1.1, ev _ h1.2]
+        rw [evalMem_cons', evalMem_cons', ih (fun w' h' => hw w' (List.mem_cons_of_mem _ h'))]
+        have h2 := h1.2
+        apply Wr.layer_eq (w := w) (w' := w) _ (ev _ h1.1.1) rfl (ev _ h1.1.2)
+        · cases e : w.blk with
+          | none => trivial
+          | some p =>
+            rw [e] at h2
+            simp only [Bool.and_eq_true] at h2
+            exact ⟨ev _ h2.1.1, ev _ h2.1.2⟩
+        · intro hs i
+          cases e : w.blk with
+          | none => rw [e] at hs; cases hs
+          | some p =>
+            rw [e] at h2
+            simp only [Bool.and_eq_true, List.all_cons, List.all_nil, decide_eq_true_eq] at h2
+            simp only [inByte8, SState.Γ, gam, Env.subst, lookupF_single]
+            rw [if_neg (by omega)]
     exact (key ss.mem hm).symm
   · intro f hfa
     have : ss.afterCall.facts = ss.facts := by unfold SState.afterCall; exact SState.setReg_facts _ _ _

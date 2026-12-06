@@ -69,9 +69,9 @@ def entryAuxv (L : Elf.Layout) : List (Term × Term) :=
 
 def entryMem (L : Elf.Layout) : List Wr :=
   let auxv := (entryAuxv L).zipIdx.flatMap fun ((k, v), i) =>
-    [⟨eTerm L (24 + 16 * i), 8, k⟩, ⟨eTerm L (32 + 16 * i), 8, v⟩]
-  [⟨spTerm L, 8, Term.ofRef (.var 1)⟩, ⟨(spTerm L).addK 8, 8, strBaseTerm⟩,
-   ⟨eTerm L 16, 8, Term.const 0⟩] ++ auxv
+    [⟨eTerm L (24 + 16 * i), 8, k, none⟩, ⟨eTerm L (32 + 16 * i), 8, v, none⟩]
+  [⟨spTerm L, 8, Term.ofRef (.var 1), none⟩, ⟨(spTerm L).addK 8, 8, strBaseTerm, none⟩,
+   ⟨eTerm L 16, 8, Term.const 0, none⟩] ++ auxv
 
 /-- The ranges of the variables (`WorldInput.Valid` bounds `S` and `argc`). -/
 def entryVi : List VarInfo :=

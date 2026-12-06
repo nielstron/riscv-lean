@@ -199,7 +199,7 @@ def execSym (P : Prog) (ss : SState) (i : Instr) (len : BitVec 64) : Except Stri
   | .store op rs1 rs2 imm =>
     let a := (ss.reg rs1).addK (imm.signExtend 64)
     if !accessOk P ss.vi ss.defs ss.rf (fun r => r.w) a (stSize op) then throw s!"store at {repr a}" else
-    pure (next { ss with mem := ⟨a, stSize op, ss.reg rs2⟩ :: pruneW ss.vi ss.defs a (stSize op) ss.mem })
+    pure (next { ss with mem := ⟨a, stSize op, ss.reg rs2, none⟩ :: pruneW ss.vi ss.defs a (stSize op) ss.mem })
   | .opImm o rd rs1 imm => pure (wr rd (opImmT ss.vi ss.al o imm (ss.reg rs1) ss.defs))
   | .shiftImm o rd rs1 sh => pure (wr rd (shiftT ss.vi o sh (ss.reg rs1) ss.defs))
   | .shiftImmW o rd rs1 sh => pure (wr rd (allocS ss.vi (.shW o sh (ss.reg rs1)) ss.defs))

@@ -18,20 +18,75 @@ namespace RV64.User.Env.SymExec
 
 open RV64.User
 
-/-- A write of the low `n` bytes of `val` at `addr`. -/
+/-- A write of the low `n` bytes of `val` at `addr`; or, when `blk = some (len, off)`, a read of
+the input: the `len` bytes at `addr` are input bytes `off`, `off + 1`, … (`n`, `val` unused). -/
 structure Wr where
   addr : Term
   n : Nat
   val : Term
+  blk : Option (Term × Term)
   deriving DecidableEq, Repr
+
+/-- the memory `m` with the entry `w` on top -/
+def Wr.layer (Γ : Ref → BitVec 64) (w : Wr) (m : BitVec 64 → BitVec 8) : BitVec 64 → BitVec 8 := fun b =>
+  match w.blk with
+  | none =>
+    if (b - w.addr.eval Γ).toNat < w.n then (w.val.eval Γ).extractLsb' (8 * (b - w.addr.eval Γ).toNat) 8
+    else m b
+  | some (len, off) =>
+    if (b - w.addr.eval Γ).toNat < (len.eval Γ).toNat then
+      inByte8 Γ ((off.eval Γ).toNat + (b - w.addr.eval Γ).toNat)
+    else m b
 
 def evalMem (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) : List Wr → BitVec 64 → BitVec 8
   | [] => m
-  | w :: ws => fun b =>
-    if (b - w.addr.eval Γ).toNat < w.n then (w.val.eval Γ).extractLsb' (8 * (b - w.addr.eval Γ).toNat) 8
-    else evalMem Γ m ws b
+  | w :: ws => w.layer Γ (evalMem Γ m ws)
 
-def Wr.wf (N : Nat) (w : Wr) : Bool := w.addr.wf N && w.val.wf N && w.n ≤ 8
+/-- the input blocks `b` under `Γ` and `b'` under `Γ'` have the same values -/
+def BlkEq (Γ Γ' : Ref → BitVec 64) : Option (Term × Term) → Option (Term × Term) → Prop
+  | none, none => True
+  | some (l, o), some (l', o') => l.eval Γ = l'.eval Γ' ∧ o.eval Γ = o'.eval Γ'
+  | _, _ => False
+
+theorem Wr.layer_eq {Γ Γ' : Ref → BitVec 64} {w w' : Wr} (m : BitVec 64 → BitVec 8)
+    (ha : w.addr.eval Γ = w'.addr.eval Γ') (hn : w.n = w'.n) (hv : w.val.eval Γ = w'.val.eval Γ')
+    (hb : BlkEq Γ Γ' w.blk w'.blk) (hi : w.blk.isSome → ∀ i, inByte8 Γ i = inByte8 Γ' i) :
+    w.layer Γ m = w'.layer Γ' m := by
+  funext b
+  unfold Wr.layer
+  cases hw : w.blk with
+  | none =>
+    cases hw' : w'.blk with
+    | none => simp only [ha, hn, hv]
+    | some p => rw [hw, hw'] at hb; exact hb.elim
+  | some p =>
+    obtain ⟨l, o⟩ := p
+    cases hw' : w'.blk with
+    | none => rw [hw, hw'] at hb; exact hb.elim
+    | some p' =>
+      obtain ⟨l', o'⟩ := p'
+      rw [hw, hw'] at hb
+      simp only [BlkEq] at hb
+      simp only [ha, hb.1, hb.2, hi (by simp [hw])]
+
+/-- The layer of `w` is the same under `Γ` and `Γ'` when they agree on its terms and on the
+input bytes. -/
+theorem Wr.layer_congr {Γ Γ' : Ref → BitVec 64} (w : Wr) (m : BitVec 64 → BitVec 8)
+    (ha : w.addr.eval Γ = w.addr.eval Γ') (hv : w.val.eval Γ = w.val.eval Γ')
+    (hb : ∀ len off, w.blk = some (len, off) → len.eval Γ = len.eval Γ' ∧ off.eval Γ = off.eval Γ')
+    (hi : ∀ i, inByte8 Γ i = inByte8 Γ' i) : w.layer Γ m = w.layer Γ' m := by
+  funext b
+  unfold Wr.layer
+  split
+  · rw [ha, hv]
+  · rename_i len off e
+    rw [ha, (hb len off e).1, (hb len off e).2, hi]
+
+def Wr.blkWf (N : Nat) (w : Wr) : Bool := match w.blk with
+  | none => true
+  | some (len, off) => len.wf N && off.wf N
+
+def Wr.wf (N : Nat) (w : Wr) : Bool := w.addr.wf N && w.val.wf N && w.n ≤ 8 && w.blkWf N
 
 /-- What the program's image says the memory held before the run, where it says anything, and
 the mapped regions. -/
@@ -159,12 +214,12 @@ theorem readLE_of_bytes {m : BitVec 64 → BitVec 8} {a v : BitVec 64} {d : Nat}
     rw [Nat.mod_eq_of_lt (by omega), hm]
 
 theorem readLE_cons_disjoint {Γ : Ref → BitVec 64} {m : BitVec 64 → BitVec 8} {w : Wr} {ws : List Wr}
-    {a : BitVec 64} {n : Nat} (h1 : w.n ≤ (a - w.addr.eval Γ).toNat)
+    {a : BitVec 64} {n : Nat} (hk : w.blk = none) (h1 : w.n ≤ (a - w.addr.eval Γ).toNat)
     (h2 : (a - w.addr.eval Γ).toNat + n ≤ 2 ^ 64) :
     readLE (evalMem Γ m (w :: ws)) a n = readLE (evalMem Γ m ws) a n := by
   apply readLE_congr
   intro i hi
-  simp only [evalMem]
+  simp only [evalMem, Wr.layer, hk]
   rw [if_neg]
   have e : (a + BitVec.ofNat 64 i - w.addr.eval Γ).toNat = (a - w.addr.eval Γ).toNat + i := by
     have : a + BitVec.ofNat 64 i - w.addr.eval Γ = (a - w.addr.eval Γ) + BitVec.ofNat 64 i := by grind
@@ -173,11 +228,12 @@ theorem readLE_cons_disjoint {Γ : Ref → BitVec 64} {m : BitVec 64 → BitVec 
   omega
 
 theorem readLE_cons_inside {Γ : Ref → BitVec 64} {m : BitVec 64 → BitVec 8} {w : Wr} {ws : List Wr}
-    {a : BitVec 64} {n d : Nat} (hd : (a - w.addr.eval Γ).toNat = d) (hn : d + n ≤ w.n) (hw : w.n ≤ 8) :
+    {a : BitVec 64} {n d : Nat} (hk : w.blk = none) (hd : (a - w.addr.eval Γ).toNat = d) (hn : d + n ≤ w.n)
+    (hw : w.n ≤ 8) :
     readLE (evalMem Γ m (w :: ws)) a n = (((w.val.eval Γ) >>> (8 * d)).setWidth (8 * n)).setWidth 64 := by
   apply readLE_of_bytes n (by omega)
   intro i hi
-  simp only [evalMem]
+  simp only [evalMem, Wr.layer, hk]
   have e : (a + BitVec.ofNat 64 i - w.addr.eval Γ).toNat = d + i := by
     have : a + BitVec.ofNat 64 i - w.addr.eval Γ = (a - w.addr.eval Γ) + BitVec.ofNat 64 i := by grind
     rw [this, BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (a := i) (by omega), hd,
@@ -247,9 +303,13 @@ theorem evalMem_grows (ρ : Env) {defs defs' : List Def} (h : Grows defs defs') 
   | w :: ws, hw => by
     have h1 := hw w (List.mem_cons_self ..)
     simp only [Wr.wf, Bool.and_eq_true, decide_eq_true_eq] at h1
-    funext b
-    simp only [evalMem, Term.eval_grows ρ h h1.1.1, Term.eval_grows ρ h h1.1.2,
-      evalMem_grows ρ h ws (fun w' hw' => hw w' (List.mem_cons_of_mem _ hw'))]
+    simp only [evalMem, evalMem_grows ρ h ws (fun w' hw' => hw w' (List.mem_cons_of_mem _ hw'))]
+    apply Wr.layer_congr _ _ (Term.eval_grows ρ h h1.1.1.1) (Term.eval_grows ρ h h1.1.1.2)
+    · intro len off e
+      have h2 := h1.2
+      simp only [Wr.blkWf, e, Bool.and_eq_true] at h2
+      exact ⟨Term.eval_grows ρ h h2.1, Term.eval_grows ρ h h2.2⟩
+    · intro i; rfl
 
 theorem alloc_sound (ρ : Env) {d : Def} {defs defs' : List Def} {t : Term}
     (h : alloc d defs = (t, defs')) (hd : d.wf defs.length) :

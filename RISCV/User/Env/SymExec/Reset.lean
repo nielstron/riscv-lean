@@ -98,7 +98,20 @@ def Term.avoids (F : List (Nat × Term)) (t : Term) : Bool :=
     | .var i => (lookupF F i).isNone
     | .atom _ => true
 
-def Def.avoids (F : List (Nat × Term)) (d : Def) : Bool := d.args.all (·.avoids F)
+def Def.avoids (F : List (Nat × Term)) (d : Def) : Bool :=
+  d.args.all (·.avoids F) && match d with
+    | .inb _ => F.all (·.1 < inBase)
+    | _ => true
+
+theorem lookupF_none {F : List (Nat × Term)} {i : Nat} (h : ∀ p ∈ F, p.1 ≠ i) : lookupF F i = none := by
+  unfold lookupF
+  induction F with
+  | nil => rfl
+  | cons p F ih =>
+    have h1 := h p (List.mem_cons_self ..)
+    have : (i == p.1) = false := by simp [Ne.symm h1]
+    simp only [List.lookup, this]
+    exact ih (fun q hq => h q (List.mem_cons_of_mem _ hq))
 
 /-- `ρ` with the variables of `F` given the values of their terms under `Γ` -/
 def Env.subst (ρ : Env) (F : List (Nat × Term)) (Γ : Ref → BitVec 64) : Env where
@@ -125,14 +138,20 @@ theorem Term.eval_avoids {F : List (Nat × Term)} {Γ : Ref → BitVec 64} {ρ :
 theorem Def.eval_avoids {F : List (Nat × Term)} {Γ : Ref → BitVec 64} {ρ : Env} {d : Def}
     (h : d.avoids F = true) (vs : List (BitVec 64)) :
     d.eval (gam (ρ.subst F Γ) vs) (ρ.subst F Γ).mem = d.eval (gam ρ vs) ρ.mem := by
-  simp only [Def.avoids, List.all_eq_true] at h
+  simp only [Def.avoids, Bool.and_eq_true, List.all_eq_true] at h
   have h1 : ∀ t ∈ d.args, t.eval (gam (ρ.subst F Γ) vs) = t.eval (gam ρ vs) :=
-    fun t ht => Term.eval_avoids (h t ht) vs
+    fun t ht => Term.eval_avoids (h.1 t ht) vs
   have hm : (ρ.subst F Γ).mem = ρ.mem := rfl
   rw [hm]
   cases d <;> simp only [Def.args, List.mem_cons, forall_eq_or_imp,
     forall_eq, List.not_mem_nil, or_false] at h1 <;> simp only [Def.eval] <;>
     (try rw [h1.1, h1.2]) <;> (try rw [h1])
+  -- an input byte: its variable is not one of `F`'s
+  rename_i a
+  have hF := h.2
+  simp only [List.all_eq_true, decide_eq_true_eq] at hF
+  simp only [inByte, inByte8, gam, Env.subst]
+  rw [lookupF_none (fun p hp => by have := hF p hp; omega)]
 
 theorem vals_avoids {F : List (Nat × Term)} {Γ : Ref → BitVec 64} {ρ : Env} {defs : List Def}
     (h : defs.all (·.avoids F) = true) : vals (ρ.subst F Γ) defs = vals ρ defs := by
@@ -156,7 +175,9 @@ theorem vals_avoids {F : List (Nat × Term)} {Γ : Ref → BitVec 64} {ρ : Env}
 def dedup : List Wr → List Wr
   | [] => []
   | w :: ws => match dedup ws with
-    | w2 :: rest => if w.addr == w2.addr && w2.n ≤ w.n then w :: rest else w :: w2 :: rest
+    | w2 :: rest =>
+      if w.blk.isNone && w2.blk.isNone && w.addr == w2.addr && w2.n ≤ w.n then w :: rest
+      else w :: w2 :: rest
     | [] => [w]
 
 theorem wbytes_shadow (m : BitVec 64 → BitVec 8) (a v v' : BitVec 64) {n n' : Nat} (h : n' ≤ n) :
@@ -178,37 +199,197 @@ theorem dedup_eval (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) :
       rw [e] at ih
       split
       · rename_i hc
-        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hc
-        rw [evalMem_cons, evalMem_cons, ← ih, evalMem_cons, hc.1, wbytes_shadow _ _ _ _ hc.2]
-      · rw [evalMem_cons, evalMem_cons, evalMem_cons, ← ih, evalMem_cons]
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Option.isNone_iff_eq_none] at hc
+        obtain ⟨⟨⟨k1, k2⟩, ha⟩, hn⟩ := hc
+        rw [evalMem_cons _ _ _ _ k1, evalMem_cons _ _ _ _ k1, ← ih, evalMem_cons _ _ _ _ k2, ha,
+          wbytes_shadow _ _ _ _ hn]
+      · exact congrArg (Wr.layer Γ w) ih
     · rename_i e
       rw [e] at ih
-      rw [evalMem_cons, evalMem_cons, ← ih]
+      exact congrArg (Wr.layer Γ w) ih
 
-def Wr.subst (F : List (Nat × Term)) (w : Wr) : Wr := ⟨w.addr.subst F, w.n, w.val.subst F⟩
+/-! ## Memory: merging input blocks that follow each other -/
 
-/-- the two lists of writes have the same effect for every value of the references -/
-def memSame : List Wr → List Wr → Bool
-  | [], [] => true
-  | w :: ws, w' :: ws' => w.addr.same w'.addr && w.n == w'.n && w.val.same w'.val && memSame ws ws'
+/-- `w` (newer) and `w2` as one input block, when `w` starts where `w2` ends and continues its
+input, and the lengths and offsets cannot wrap -/
+def mergeOk (vi : List VarInfo) (defs : List Def) (w w2 : Wr) : Option Wr :=
+  match w.blk, w2.blk with
+  | some (l2, o2), some (l1, o1) =>
+    match natRange vi defs l1, natRange vi defs l2, natRange vi defs o1 with
+    | some (_, h1), some (_, h2), some (_, h3) =>
+      if decide (h1 + h2 + h3 < 2 ^ 64) && w.addr.same (w2.addr.add l1) && o2.same (o1.add l1) then
+        some ⟨w2.addr, 0, Term.const 0, some (l1.add l2, o1)⟩
+      else none
+    | _, _, _ => none
+  | _, _ => none
+
+def mergeBlks (vi : List VarInfo) (defs : List Def) : List Wr → List Wr
+  | [] => []
+  | w :: ws => match mergeBlks vi defs ws with
+    | w2 :: rest => match mergeOk vi defs w w2 with
+      | some w' => w' :: rest
+      | none => w :: w2 :: rest
+    | [] => [w]
+
+theorem mergeOk_layer {vi : List VarInfo} {defs : List Def} {Γ : Ref → BitVec 64}
+    (hb : BoundsOk vi defs Γ) {w w2 w' : Wr} (h : mergeOk vi defs w w2 = some w')
+    (m : BitVec 64 → BitVec 8) : w.layer Γ (w2.layer Γ m) = w'.layer Γ m := by
+  unfold mergeOk at h
+  cases e2 : w.blk with
+  | none => rw [e2] at h; cases h
+  | some p2 =>
+  cases e1 : w2.blk with
+  | none => rw [e2, e1] at h; cases h
+  | some p1 =>
+  obtain ⟨l2, o2⟩ := p2
+  obtain ⟨l1, o1⟩ := p1
+  rw [e2, e1] at h
+  dsimp only at h
+  cases r1 : natRange vi defs l1 with
+  | none => rw [r1] at h; cases h
+  | some q1 =>
+  cases r2 : natRange vi defs l2 with
+  | none => rw [r1, r2] at h; cases h
+  | some q2 =>
+  cases r3 : natRange vi defs o1 with
+  | none => rw [r1, r2, r3] at h; cases h
+  | some q3 =>
+  rw [r1, r2, r3] at h
+  dsimp only at h
+  split at h
+  · rename_i hc
+    cases h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+    obtain ⟨⟨hsum, ha⟩, ho⟩ := hc
+    have b1 := natRange_sound hb r1
+    have b2 := natRange_sound hb r2
+    have b3 := natRange_sound hb r3
+    have ea := Term.same_eval ha Γ
+    have eo := Term.same_eval ho Γ
+    simp only [Term.eval_add] at ea eo
+    funext b
+    simp only [Wr.layer, e1, e2, Term.eval_add]
+    rw [ea, eo]
+    generalize w2.addr.eval Γ = A at *
+    generalize l1.eval Γ = L1 at *
+    generalize l2.eval Γ = L2 at *
+    generalize o1.eval Γ = O1 at *
+    have hL : (L1 + L2).toNat = L1.toNat + L2.toNat := by
+      rw [BitVec.toNat_add, Nat.mod_eq_of_lt (by omega)]
+    have hO : (O1 + L1).toNat = O1.toNat + L1.toNat := by
+      rw [BitVec.toNat_add, Nat.mod_eq_of_lt (by omega)]
+    have hD : (b - (A + L1)).toNat =
+        if L1.toNat ≤ (b - A).toNat then (b - A).toNat - L1.toNat else 2 ^ 64 + (b - A).toNat - L1.toNat := by
+      have : b - (A + L1) = (b - A) - L1 := by bv_omega
+      rw [this, BitVec.toNat_sub]
+      have := (b - A).isLt
+      split <;> omega
+    rw [hL, hO]
+    have := (b - A).isLt
+    have := b1.2; have := b2.2; have := b3.2
+    by_cases c1 : L1.toNat ≤ (b - A).toNat
+    · rw [hD, if_pos c1]
+      by_cases c2 : (b - A).toNat - L1.toNat < L2.toNat
+      · rw [if_pos c2, if_pos (by omega)]; congr 1; omega
+      · rw [if_neg c2, if_neg (by omega), if_neg (by omega)]
+    · rw [hD, if_neg c1, if_neg (by omega), if_pos (by omega), if_pos (by omega)]
+  · cases h
+
+theorem mergeBlks_eval {vi : List VarInfo} {defs : List Def} {Γ : Ref → BitVec 64}
+    (hb : BoundsOk vi defs Γ) (m : BitVec 64 → BitVec 8) :
+    ∀ ws, evalMem Γ m (mergeBlks vi defs ws) = evalMem Γ m ws
+  | [] => rfl
+  | w :: ws => by
+    have ih := mergeBlks_eval hb m ws
+    simp only [mergeBlks]
+    split
+    · rename_i w2 rest e
+      rw [e] at ih
+      split
+      · rename_i w' hm
+        rw [evalMem_cons', ← mergeOk_layer hb hm, ← evalMem_cons', ih]; rfl
+      · exact congrArg (Wr.layer Γ w) ih
+    · rename_i e
+      rw [e] at ih
+      exact congrArg (Wr.layer Γ w) ih
+
+def Wr.subst (F : List (Nat × Term)) (w : Wr) : Wr :=
+  ⟨w.addr.subst F, w.n, w.val.subst F, w.blk.map fun p => (p.1.subst F, p.2.subst F)⟩
+
+def blkSame : Option (Term × Term) → Option (Term × Term) → Bool
+  | none, none => true
+  | some (l, o), some (l', o') => l.same l' && o.same o'
   | _, _ => false
+
+theorem blkSame_eq {b b' : Option (Term × Term)} (h : blkSame b b' = true) (Γ : Ref → BitVec 64) :
+    BlkEq Γ Γ b b' := by
+  match b, b', h with
+  | none, none, _ => trivial
+  | some (l, o), some (l', o'), h =>
+    simp only [blkSame, Bool.and_eq_true] at h
+    exact ⟨Term.same_eval h.1 Γ, Term.same_eval h.2 Γ⟩
+
+/-- an input block of length 0 -/
+def Wr.emptyBlk (w : Wr) : Bool := match w.blk with
+  | some (l, _) => l.asConst == some 0
+  | none => false
+
+theorem Wr.layer_emptyBlk {w : Wr} (h : w.emptyBlk = true) (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) :
+    w.layer Γ m = m := by
+  unfold Wr.emptyBlk at h
+  funext b
+  unfold Wr.layer
+  split
+  · rename_i e; rw [e] at h; cases h
+  · rename_i l o e
+    rw [e] at h
+    simp only [beq_iff_eq] at h
+    rw [Term.eval_of_asConst h, if_neg (by simp)]
+
+/-- the two lists of writes have the same effect for every value of the references (empty input
+blocks of the first are passed over) -/
+def memSame : List Wr → List Wr → Bool
+  | [], ws' => ws'.isEmpty
+  | w :: ws, ws' => if w.emptyBlk then memSame ws ws' else match ws' with
+    | w' :: ws'' => w.addr.same w'.addr && w.n == w'.n && w.val.same w'.val &&
+        blkSame w.blk w'.blk && memSame ws ws''
+    | [] => false
 
 theorem memSame_eval (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) :
     ∀ ws ws', memSame ws ws' = true → evalMem Γ m ws = evalMem Γ m ws'
-  | [], [], _ => rfl
-  | w :: ws, w' :: ws', h => by
-    simp only [memSame, Bool.and_eq_true, beq_iff_eq] at h
-    rw [evalMem_cons, evalMem_cons, memSame_eval Γ m ws ws' h.2, Term.same_eval h.1.1.1,
-      Term.same_eval h.1.2, h.1.1.2]
-  | [], _ :: _, h => by simp [memSame] at h
-  | _ :: _, [], h => by simp [memSame] at h
+  | [], ws', h => by simp only [memSame, List.isEmpty_iff] at h; subst h; rfl
+  | w :: ws, ws', h => by
+    simp only [memSame] at h
+    split at h
+    · rename_i he
+      rw [evalMem_cons', Wr.layer_emptyBlk he]
+      exact memSame_eval Γ m ws ws' h
+    · split at h
+      · rename_i w' ws''
+        simp only [Bool.and_eq_true, beq_iff_eq] at h
+        rw [evalMem_cons', evalMem_cons', memSame_eval Γ m ws ws'' h.2]
+        exact Wr.layer_eq _ (Term.same_eval h.1.1.1.1 Γ) h.1.1.1.2 (Term.same_eval h.1.1.2 Γ)
+          (blkSame_eq h.1.2 Γ) (fun _ _ => rfl)
+      · cases h
 
-theorem evalMem_subst (F : List (Nat × Term)) (Γ : Ref → BitVec 64) (m : BitVec 64 → BitVec 8) :
+theorem substΓ_inByte8 {F : List (Nat × Term)} (hF : F.all (·.1 < inBase) = true) (Γ : Ref → BitVec 64)
+    (i : Nat) : inByte8 (substΓ F Γ) i = inByte8 Γ i := by
+  simp only [List.all_eq_true, decide_eq_true_eq] at hF
+  simp only [inByte8, substΓ]
+  rw [lookupF_none (fun p hp => by have := hF p hp; omega)]
+
+theorem evalMem_subst (F : List (Nat × Term)) (hF : F.all (·.1 < inBase) = true) (Γ : Ref → BitVec 64)
+    (m : BitVec 64 → BitVec 8) :
     ∀ ws, evalMem Γ m (ws.map (Wr.subst F)) = evalMem (substΓ F Γ) m ws
   | [] => rfl
   | w :: ws => by
-    rw [List.map_cons, evalMem_cons, evalMem_cons, evalMem_subst F Γ m ws]
-    simp only [Wr.subst, Term.subst_eval]
+    rw [List.map_cons, evalMem_cons', evalMem_cons', evalMem_subst F hF Γ m ws]
+    apply Wr.layer_eq (w := w.subst F) (w' := w) _ (Term.subst_eval F Γ _) rfl (Term.subst_eval F Γ _)
+    · simp only [Wr.subst]
+      cases w.blk with
+      | none => trivial
+      | some p => exact ⟨Term.subst_eval F Γ _, Term.subst_eval F Γ _⟩
+    · intro _ i; exact (substΓ_inByte8 hF Γ i).symm
 
 /-! ## The check -/
 
@@ -220,9 +401,10 @@ def Fact.same (f g : Fact) : Bool := f.op == g.op && f.a.same g.a && f.b.same g.
 means what the corresponding part of `ss` means. Range facts are left to the proof. -/
 def resetOk (ss ssT : SState) (F : List (Nat × Term)) : Bool :=
   ssT.wf && ss.defs.take ssT.defs.length == ssT.defs && ssT.defs.all (·.avoids F) &&
+  F.all (·.1 < inBase) &&
   F.all (·.2.wf ss.defs.length) && ssT.pc == ss.pc &&
   (List.range 32).all (fun r => ((ssT.reg (BitVec.ofNat 5 r)).subst F).same (ss.reg (BitVec.ofNat 5 r))) &&
-  memSame (ssT.mem.map (Wr.subst F)) (dedup ss.mem) &&
+  memSame (ssT.mem.map (Wr.subst F)) (mergeBlks ss.vi ss.defs (dedup ss.mem)) &&
   ssT.facts.all (fun f => ss.facts.any (Fact.same (f.subst F))) &&
   ssT.al.all (fun t => ss.al.any ((t.subst F).same ·)) &&
   (List.range ssT.vi.length).all (fun i => (lookupF F i).isSome || ssT.vi[i]? == ss.vi[i]?)
@@ -259,17 +441,30 @@ theorem reset_eval {ss ssT : SState} {F : List (Nat × Term)}
 
 theorem reset_evalMem {ss ssT : SState} {F : List (Nat × Term)}
     (hpre : ss.defs.take ssT.defs.length = ssT.defs) (hav : ssT.defs.all (·.avoids F) = true)
-    (m : BitVec 64 → BitVec 8) :
+    (hF : F.all (·.1 < inBase) = true) (m : BitVec 64 → BitVec 8) :
     ∀ ws : List Wr, (∀ w ∈ ws, w.wf ssT.defs.length = true) →
       evalMem (ssT.Γ (ρ.subst F (ss.Γ ρ))) m ws = evalMem (ss.Γ ρ) m (ws.map (Wr.subst F))
   | [], _ => rfl
   | w :: ws, hw => by
     have h1 := hw w (List.mem_cons_self ..)
     simp only [Wr.wf, Bool.and_eq_true, decide_eq_true_eq] at h1
-    rw [List.map_cons, evalMem_cons, evalMem_cons,
-      reset_evalMem hpre hav m ws (fun w' h' => hw w' (List.mem_cons_of_mem _ h')),
-      reset_eval hpre hav h1.1.1, reset_eval hpre hav h1.1.2]
-    rfl
+    rw [List.map_cons, evalMem_cons', evalMem_cons',
+      reset_evalMem hpre hav hF m ws (fun w' h' => hw w' (List.mem_cons_of_mem _ h'))]
+    apply Wr.layer_eq (w := w) (w' := w.subst F) _ (reset_eval hpre hav h1.1.1.1) rfl
+      (reset_eval hpre hav h1.1.1.2)
+    · have h2 := h1.2
+      simp only [Wr.subst]
+      unfold Wr.blkWf at h2
+      cases e : w.blk with
+      | none => trivial
+      | some p =>
+        rw [e] at h2
+        simp only [Bool.and_eq_true] at h2
+        exact ⟨reset_eval hpre hav h2.1, reset_eval hpre hav h2.2⟩
+    · intro _ i
+      simp only [inByte8, SState.Γ, gam, Env.subst]
+      simp only [List.all_eq_true, decide_eq_true_eq] at hF
+      rw [lookupF_none (fun p hp => by have := hF p hp; omega)]
 
 theorem reg_ofNat (r : BitVec 5) : BitVec.ofNat 5 r.toNat = r := by simp
 
@@ -285,8 +480,9 @@ theorem Rel.reset (h : Rel P ρ ss s) {ssT : SState} {F : List (Nat × Term)}
     Rel P (ρ.subst F (ss.Γ ρ)) ssT s := by
   simp only [resetOk, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.any_eq_true,
     List.mem_range] at hok
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hwf, hpre⟩, hav⟩, hF⟩, hpc⟩, hregs⟩, hmem⟩, hfacts⟩, hal⟩, hvi⟩ := hok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hwf, hpre⟩, hav⟩, hIn⟩, hF⟩, hpc⟩, hregs⟩, hmem⟩, hfacts⟩, hal⟩, hvi⟩ := hok
   replace hav : ssT.defs.all (·.avoids F) = true := List.all_eq_true.mpr hav
+  replace hIn : F.all (·.1 < inBase) = true := by simpa [List.all_eq_true] using hIn
   have wp := SState.wf_parts hwf
   refine ⟨hwf, ?_, h.known, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro i v hv
@@ -309,7 +505,8 @@ theorem Rel.reset (h : Rel P ρ ss s) {ssT : SState} {F : List (Nat × Term)}
     rw [reg_ofNat] at this
     exact (Term.same_eval this _).symm
   · rw [h.mem, show (ρ.subst F (ss.Γ ρ)).mem = ρ.mem from rfl,
-      reset_evalMem hpre hav ρ.mem ssT.mem wp.mem, memSame_eval _ _ _ _ hmem, dedup_eval]
+      reset_evalMem hpre hav hIn ρ.mem ssT.mem wp.mem, memSame_eval _ _ _ _ hmem,
+      mergeBlks_eval (Γ := ss.Γ ρ) (boundsOk ρ ss.vi ss.defs h.env), dedup_eval]
   · intro f hf
     obtain ⟨g, hg, hs⟩ := hfacts f hf
     simp only [Fact.same, Fact.subst, Bool.and_eq_true, beq_iff_eq] at hs

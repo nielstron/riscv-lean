@@ -283,25 +283,26 @@ theorem entry_agrees (hv : wi.Valid) :
   have hA := Init.argc_pos wi
   -- a write of word `i` of the stack
   have word : ∀ (w : Wr) (i : Nat), i < (Init.words (imgOf cs n L) wi).length → w.n = 8 →
-      w.addr.eval (entryΓ cs n L wi c) = BitVec.ofNat 64 (Init.sp (imgOf cs n L) wi + 8 * i) →
+      w.blk = none → w.addr.eval (entryΓ cs n L wi c) = BitVec.ofNat 64 (Init.sp (imgOf cs n L) wi + 8 * i) →
       w.val.eval (entryΓ cs n L wi c) = BitVec.ofNat 64 ((Init.words (imgOf cs n L) wi).getD i 0) →
       Agrees (entryΓ cs n L wi c) (entryState (imgOf cs n L) wi c).mem w := by
-    intro w i hi hn8 ha hval k hk
+    intro w i hi hn8 hb ha hval
+    refine ⟨hb, fun k hk => ?_⟩
     rw [ha, hval]
     exact stack_word c hv i hi k (by omega)
   have hlen := entryAuxv_length L
   intro w hw
   simp only [entryMem, List.cons_append, List.mem_cons, List.nil_append] at hw
   rcases hw with rfl | rfl | rfl | hw
-  · refine word _ 0 (by omega) rfl (by rw [hsp]; rfl) ?_
+  · refine word _ 0 (by omega) rfl rfl (by rw [hsp]; rfl) ?_
     rw [Init.words_get0, Term.eval_ofRef]
     apply BitVec.eq_of_toNat_eq
     rw [show entryΓ cs n L wi c (.var 1) = (entryEnv (imgOf cs n L) wi c).var 1 from rfl, v1,
       BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by have := (Init.valid_bounds hv).2; omega)]
-  · refine word _ 1 (by omega) rfl ?_ ?_
+  · refine word _ 1 (by omega) rfl rfl ?_ ?_
     · rw [Term.eval_addK, hsp]; apply BitVec.eq_of_toNat_eq; simp
     · rw [Init.words_get1, hstr]
-  · refine word _ (wi.effectiveArgv.length + 2) (by omega) rfl ?_ ?_
+  · refine word _ (wi.effectiveArgv.length + 2) (by omega) rfl rfl ?_ ?_
     · have := he 16; rw [show ((16 : Nat) : Int) = 16 from rfl] at this; rw [this]; congr 1
     · rw [Init.words_getEnv]; simp
   · obtain ⟨⟨⟨k, v⟩, j⟩, hmem, hw⟩ := List.mem_flatMap.mp hw
@@ -318,10 +319,10 @@ theorem entry_agrees (hv : wi.Valid) :
     rw [hg] at wk wv
     simp only [List.mem_cons, List.mem_nil_iff, or_false] at hw
     rcases hw with rfl | rfl
-    · refine word _ (wi.effectiveArgv.length + 3 + 2 * j) (by omega) rfl ?_ ?_
+    · refine word _ (wi.effectiveArgv.length + 3 + 2 * j) (by omega) rfl rfl ?_ ?_
       · have := he (24 + 16 * j); push_cast at this; rw [this]; congr 1; omega
       · rw [wk]; exact hm.1
-    · refine word _ (wi.effectiveArgv.length + 3 + (2 * j + 1)) (by omega) rfl ?_ ?_
+    · refine word _ (wi.effectiveArgv.length + 3 + (2 * j + 1)) (by omega) rfl rfl ?_ ?_
       · have := he (32 + 16 * j); push_cast at this; rw [this]; congr 1; omega
       · rw [wv]; exact hm.2
 
