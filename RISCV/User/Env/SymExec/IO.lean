@@ -343,6 +343,8 @@ theorem Reaches.readStdin {c : Choices} {P : Prog} {ρ : Env} {ss : SState} {ipo
        (w.stdin ≠ [] ∧ ∃ ρ', SymIO P ρ' (ss.afterRead ipos hi)
           (ipos.add (Term.ofRef (.var ss.vi.length))) s' w' M' ∧
           w'.stdin = w.stdin.drop (ρ'.var ss.vi.length).toNat ∧ 1 ≤ (ρ'.var ss.vi.length).toNat ∧
+          (ρ'.var ss.vi.length).toNat ≤ w.stdin.length ∧ (ρ'.var ss.vi.length).toNat ≤ hi ∧
+          ipos.eval (gam ρ' []) = ipos.eval (gam ρ []) ∧
           ∀ j, inByte8 (gam ρ' []) j = inByte8 (gam ρ []) j))) := by
   obtain ⟨⟨hrs, hrel, hM⟩, h0, h1, hiw, hst⟩ := h
   simp only [readOk, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hok
@@ -416,7 +418,8 @@ theorem Reaches.readStdin {c : Choices} {P : Prog} {ρ : Env} {ss : SState} {ipo
       intro vs vs' j; rw [← hρ']; exact inByte8_subst hv vs vs' j
     have hpos : ∀ vs, ipos.eval (gam ρ' vs) = ipos.eval (gam ρ []) := by
       intro vs; rw [← hρ']; exact eval_subst_wf0 hiw hipav vs
-    refine ⟨?_, by rw [hvar, hxn], by rw [hvar, hxn]; omega, fun j => hin [] [] j⟩
+    refine ⟨?_, by rw [hvar, hxn], by rw [hvar, hxn]; omega, by rw [hvar, hxn]; omega,
+      by rw [hvar, hxn]; exact hnhi, hpos [], fun j => hin [] [] j⟩
     have hs1 := setX_mem s 10 (BitVec.ofInt 64 n)
     have hm1 : evalMem (ss.afterCall.Γ ρ') ρ.mem ss.mem = M.read := by
       have := hr1.mem; rw [hs1, hM] at this

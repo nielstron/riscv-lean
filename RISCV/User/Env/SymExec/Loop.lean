@@ -305,10 +305,56 @@ theorem diffBound_sound {vi : List VarInfo} {defs : List Def} {u : Term} {R : Na
     · exact hx
   · exact hx
 
-/-- bounds of the value of `u` read as a natural number, narrowed by the facts -/
+/-- a fact `c ⋈ u` with a constant on the left, as one with `u` on the left: `c < u` is
+`u ≥ c + 1` (when `c + 1` does not wrap around) -/
+def Fact.flip (f : Fact) : Option Fact :=
+  match f.a.asConst with
+  | some c =>
+    match f.op with
+    | .bltu => if c.toNat + 1 < 2 ^ 64 then some ⟨.bgeu, f.b, Term.const (c + 1), f.res⟩ else none
+    | .bgeu => if c.toNat + 1 < 2 ^ 64 then some ⟨.bgeu, f.b, Term.const (c + 1), !f.res⟩ else none
+    | .blt => if c.toNat + 1 < 2 ^ 63 then some ⟨.bge, f.b, Term.const (c + 1), f.res⟩ else none
+    | .bge => if c.toNat + 1 < 2 ^ 63 then some ⟨.bge, f.b, Term.const (c + 1), !f.res⟩ else none
+    | _ => none
+  | none => none
+
+theorem ult_succ {c u : BitVec 64} (h : c.toNat + 1 < 2 ^ 64) : c.ult u = !(u.ult (c + 1)) := by
+  have e : (c + 1).toNat = c.toNat + 1 := by rw [BitVec.toNat_add]; simp; omega
+  simp only [BitVec.ult, e]
+  by_cases h' : c.toNat < u.toNat <;> simp [h'] <;> omega
+
+theorem slt_succ {c u : BitVec 64} (h : c.toNat + 1 < 2 ^ 63) : c.slt u = !(u.slt (c + 1)) := by
+  have e : (c + 1).toNat = c.toNat + 1 := by rw [BitVec.toNat_add]; simp; omega
+  have ec : c.toInt = c.toNat := by rw [BitVec.toInt_eq_toNat_cond, if_pos (by omega)]
+  have ec1 : (c + 1).toInt = c.toNat + 1 := by
+    rw [BitVec.toInt_eq_toNat_cond, if_pos (by omega), e]; push_cast; rfl
+  simp only [BitVec.slt, ec, ec1]
+  by_cases h' : (c.toNat : Int) < u.toInt <;> simp [h'] <;> omega
+
+theorem Fact.flip_sound {f g : Fact} {Γ : Ref → BitVec 64} (h : f.flip = some g)
+    (hf : evalBranch f.op (f.a.eval Γ) (f.b.eval Γ) = f.res) :
+    evalBranch g.op (g.a.eval Γ) (g.b.eval Γ) = g.res := by
+  obtain ⟨op, a, b, res⟩ := f
+  unfold Fact.flip at h
+  dsimp only at h hf
+  split at h
+  · rename_i c hc
+    rw [Term.eval_of_asConst hc] at hf
+    cases op <;> dsimp only at h <;> (try cases h) <;> split at h <;> cases h <;>
+      simp only [evalBranch, Term.eval_const] at hf ⊢
+    all_goals
+      rename_i hn
+      first
+        | (rw [ult_succ hn] at hf; rw [← hf]; try simp)
+        | (rw [slt_succ hn] at hf; rw [← hf]; try simp)
+  · cases h
+
+/-- bounds of the value of `u` read as a natural number, narrowed by the facts (also those with
+`u` on the right) -/
 def factRange (vi : List VarInfo) (defs : List Def) (facts : List Fact) (u : Term) : Option (Nat × Nat) :=
   (uRange vi defs u).map fun R =>
-    facts.foldl (fun R0 f => diffBound vi defs u (factBound u (decide (R.2 < 2 ^ 63)) R0 f) f) R
+    (facts ++ facts.filterMap Fact.flip).foldl
+      (fun R0 f => diffBound vi defs u (factBound u (decide (R.2 < 2 ^ 63)) R0 f) f) R
 
 theorem foldl_factBound {vi : List VarInfo} {defs : List Def} {u : Term} {sgn : Bool}
     {Γ : Ref → BitVec 64} (hb : BoundsOk vi defs Γ) (hs : sgn = true → (u.eval Γ).toNat < 2 ^ 63) :
@@ -337,8 +383,15 @@ theorem factRange_sound {vi : List VarInfo} {defs : List Def} {facts : List Fact
       split at hu
       · rename_i x hx; cases hu; rw [Term.eval_of_asConst hx]; omega
       · exact natRange_sound hb hu
+    have hf' : ∀ f ∈ facts ++ facts.filterMap Fact.flip,
+        evalBranch f.op (f.a.eval Γ) (f.b.eval Γ) = f.res := by
+      intro f hm
+      rcases List.mem_append.mp hm with hm | hm
+      · exact hf f hm
+      · obtain ⟨g, hg, e⟩ := List.mem_filterMap.mp hm
+        exact Fact.flip_sound e (hf g hg)
     have := foldl_factBound (sgn := decide (R.2 < 2 ^ 63)) hb
-      (fun e => by simp only [decide_eq_true_eq] at e; omega) facts R hf hR
+      (fun e => by simp only [decide_eq_true_eq] at e; omega) _ R hf' hR
     simp only [h] at this
     exact this
 
