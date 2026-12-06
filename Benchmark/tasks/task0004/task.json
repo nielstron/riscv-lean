@@ -1,0 +1,43 @@
+{
+  "id": "task0004",
+  "tier": 3,
+  "description": "jfdctint from TACLeBench (kernel/jfdctint, commit c6a0d73; IJG's integer forward DCT on one 8x8 block): fills the block from a fixed seed, transforms it, and exits 0 if the checksum matches; it reads no input and writes nothing. Built static with musl and gcc -O0 (build.sh). A submission may, for example, be the gcc -O2 build (submissions/task0004/O2).",
+  "namespace": "Benchmark.Task0004",
+  "kind": "elf",
+  "baseline": "baseline.elf",
+  "fuel": 10000000,
+  "heartbeat_budget": 4000000,
+  "public_inputs": [
+    {
+      "name": "plain",
+      "argv": [
+        "jfdctint"
+      ]
+    },
+    {
+      "name": "noargs",
+      "argv": []
+    },
+    {
+      "name": "path",
+      "argv": [
+        "/usr/bin/jfdctint",
+        "x",
+        "y"
+      ],
+      "stdin": "ignored\n"
+    }
+  ],
+  "hidden": {
+    "max_files": 0,
+    "max_stdin": 100
+  },
+  "timing_inputs": [
+    {
+      "name": "plain",
+      "argv": [
+        "jfdctint"
+      ]
+    }
+  ]
+}
