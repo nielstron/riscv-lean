@@ -224,39 +224,6 @@ structure Call where
   pos : Nat
   picksBefore : Nat
 
-/-- `runIO` (`Run.lean`), also logging the system calls. `replay` checks that it ends as `runIO`
-does. -/
-def runLog : Nat → RV64.User.State → World → Choices → Nat → Mem → Array Call → RunResult × Array Call
-  | 0, _, _, _, _, _, log => (.timeout, log)
-  | fuel + 1, s, w, c, pos, M, log =>
-    if let some why := wild w.regions s then (.done w .wildAccess why, log) else
-    match RV64.User.step s with
-    | .ok s' =>
-      let M' := record s s' M
-      runLog fuel { s' with mem := M'.read } w c pos M' log
-    | .error .ecall =>
-      let call (ret) := { nr := (s.getX 17).toNat, ret, pos, picksBefore := w.picks.length : Call }
-      match ((doSyscall.run c).run).run ⟨s, w, pos, M⟩ with
-      | (.ok (), sys) =>
-        runLog fuel sys.m sys.w c sys.pos sys.mem (log.push (call (some (sys.m.getX 10).toInt)))
-      | (.error (f, why), sys) => (.done sys.w f why, log.push (call none))
-    | .error .ebreak => (.done w (.signal .SIGTRAP) "ebreak", log)
-    | .error .misalignedAtomic => (.done w (.signal .SIGBUS) "misaligned atomic", log)
-    | .error .illegal =>
-      match RV64.User.fetch s with
-      | some (.csr _ _ _ _ csr, _) =>
-        if externalCsr csr then (.done w (.unsupported (csrCode csr)) "external CSR", log)
-        else (.done w (.signal .SIGILL) "illegal instruction", log)
-      | _ => (.done w (.signal .SIGILL) "illegal instruction", log)
-
-/-- `runImage`, logging the system calls -/
-def runImageLog (P : Image) (wi : WorldInput) (c : Choices) (n : Nat) : RunResult × Array Call :=
-  let s := entryState P wi c
-  let M : Mem := { base := s.mem,
-                   baseRanges := P.segments.map (fun (lo, bs, _) => (lo, lo + bs.size)) ++
-                     [((s.getX 2).toNat, stackTop)] }
-  runLog n s (initWorld P wi) c entryChoices M #[]
-
 /-- qemu's names of the modeled system calls -/
 def callNames : List (String × Nat) := open LinuxAbi in [
   ("openat", SYS_openat), ("close", SYS_close), ("read", SYS_read), ("write", SYS_write),
@@ -296,11 +263,66 @@ the process id (`tid`), and the length of a read from stdin (`Sys.read`). -/
 def plainChoiceCalls : List Nat :=
   [LinuxAbi.SYS_set_tid_address, LinuxAbi.SYS_getpid, LinuxAbi.SYS_gettid, LinuxAbi.SYS_read]
 
+/-- `runIO` (`Run.lean`), also logging the system calls. `replay` checks that it ends as `runIO`
+does.
+
+Guided by Linux's calls `guide`: when the `k`-th call is one of `plainChoiceCalls` and its result
+differs from Linux's `k`-th result `v > 0`, the call is run again with its first choice set to
+`v - 1`, and kept if it then gives `v`. Every choice set this way is returned, so the run is the
+model's run under those choices (each choice position is taken once). This sets every stdin read
+length within one run, where a search would need a run per read. -/
+def runLog (guide : Array (String × Option Int)) :
+    Nat → RV64.User.State → World → Choices → Nat → Mem → Array Call → List (Nat × Nat) →
+      RunResult × Array Call × List (Nat × Nat)
+  | 0, _, _, _, _, _, log, set => (.timeout, log, set)
+  | fuel + 1, s, w, c, pos, M, log, set =>
+    if let some why := wild w.regions s then (.done w .wildAccess why, log, set) else
+    match RV64.User.step s with
+    | .ok s' =>
+      let M' := record s s' M
+      runLog guide fuel { s' with mem := M'.read } w c pos M' log set
+    | .error .ecall =>
+      let nr := (s.getX 17).toNat
+      let call (ret) := { nr, ret, pos, picksBefore := w.picks.length : Call }
+      let sys0 : Sys := ⟨s, w, pos, M⟩
+      let run (c : Choices) := ((doSyscall.run c).run).run sys0
+      let ret (r : Except (Finish × String) Unit × Sys) : Option Int :=
+        match r with | (.ok (), sys) => some (sys.m.getX 10).toInt | _ => none
+      let r0 := run c
+      let (r, set) := Id.run do
+        if !plainChoiceCalls.contains nr then return (r0, set)
+        let some (name, some v) := guide[log.size]? | return (r0, set)
+        if name != callName nr || v ≤ 0 || ret r0 == some v then return (r0, set)
+        let k := (v - 1).toNat
+        let r1 := run ⟨fun p => if p = pos then k else c.next p⟩
+        if ret r1 == some v then return (r1, (pos, k) :: set) else return (r0, set)
+      match r with
+      | (.ok (), sys) =>
+        runLog guide fuel sys.m sys.w c sys.pos sys.mem (log.push (call (some (sys.m.getX 10).toInt))) set
+      | (.error (f, why), sys) => (.done sys.w f why, log.push (call none), set)
+    | .error .ebreak => (.done w (.signal .SIGTRAP) "ebreak", log, set)
+    | .error .misalignedAtomic => (.done w (.signal .SIGBUS) "misaligned atomic", log, set)
+    | .error .illegal =>
+      match RV64.User.fetch s with
+      | some (.csr _ _ _ _ csr, _) =>
+        if externalCsr csr then (.done w (.unsupported (csrCode csr)) "external CSR", log, set)
+        else (.done w (.signal .SIGILL) "illegal instruction", log, set)
+      | _ => (.done w (.signal .SIGILL) "illegal instruction", log, set)
+
+/-- `runImage`, logging the system calls, guided by Linux's calls (`runLog`) -/
+def runImageLog (P : Image) (wi : WorldInput) (guide : Array (String × Option Int)) (c : Choices)
+    (n : Nat) : RunResult × Array Call × List (Nat × Nat) :=
+  let s := entryState P wi c
+  let M : Mem := { base := s.mem,
+                   baseRanges := P.segments.map (fun (lo, bs, _) => (lo, lo + bs.size)) ++
+                     [((s.getX 2).toNat, stackTop)] }
+  runLog guide n s (initWorld P wi) c entryChoices M #[] []
+
 /-- Choices under which the model makes Linux's calls and ends with Linux's observation. As
 `search`, guided by the first call that differs: a menu offered before it is changed (latest
 first), and a change is followed only if more calls then match. The process id and the length of a
-stdin read are plain choices, not menus: when such a call differs, its choice is set so that it
-gives Linux's value (`plainChoiceCalls`). -/
+stdin read are plain choices, not menus: each run sets them to Linux's values as it goes
+(`runLog`); when such a call still differs, its choice is set here (`plainChoiceCalls`). -/
 partial def replay (img : Image) (wi : WorldInput) (fuel : Nat) (linux : Observation)
     (calls : List (String × Option Int)) (budget : IO.Ref Nat)
     (seen : IO.Ref (Std.HashSet (List (Nat × Nat)))) (assign : List (Nat × Nat))
@@ -310,8 +332,10 @@ partial def replay (img : Image) (wi : WorldInput) (fuel : Nat) (linux : Observa
   seen.modify (·.insert key)
   if (← budget.get) = 0 then return .error (0, #[])
   budget.modify (· - 1)
+  let (r, log, set) := runImageLog img wi calls.toArray (choicesOf assign) fuel
+  -- the choices the guide set come first: `choicesOf` takes the first entry for a position
+  let assign := set ++ assign
   let c := choicesOf assign
-  let (r, log) := runImageLog img wi c fuel
   let d := firstMismatch log calls
   let same := d = log.size && d = calls.length
   if same && Observe r == some linux then

@@ -42,13 +42,13 @@
     {
       "name": "many",
       "argv": [],
-      "stdin_random": 512,
+      "stdin_random": 4096,
       "seed": 3
     }
   ],
   "hidden": {
     "max_files": 0,
-    "max_stdin": 512
+    "max_stdin": 4096
   },
   "timing_inputs": [
     {
