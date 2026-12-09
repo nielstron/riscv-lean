@@ -1,0 +1,78 @@
+{
+  "id": "task0005",
+  "tier": 3,
+  "description": "sum: reads one byte n from standard input (n = 0 if there is none) and exits with 1 + 2 + ... + n, computed by a loop (src/sum.c); the exit status is its low 8 bits. It writes nothing. The program is built at -O0 so the loop stays a loop, with zig cc, and linked with ld.lld against the C library and start files of the pinned Alpine toolchain (build.sh). A submission may, for example, compute the sum in closed form.",
+  "namespace": "Benchmark.Task0005",
+  "kind": "elf",
+  "baseline": "baseline.elf",
+  "fuel": 1000000,
+  "heartbeat_budget": 4000000,
+  "public_inputs": [
+    {
+      "name": "empty",
+      "argv": [
+        "sum"
+      ],
+      "stdin": ""
+    },
+    {
+      "name": "zero",
+      "argv": [
+        "sum"
+      ],
+      "stdin_hex": "00"
+    },
+    {
+      "name": "one",
+      "argv": [
+        "sum"
+      ],
+      "stdin_hex": "01"
+    },
+    {
+      "name": "hundred",
+      "argv": [
+        "sum"
+      ],
+      "stdin_hex": "64"
+    },
+    {
+      "name": "max",
+      "argv": [],
+      "stdin_hex": "ff"
+    },
+    {
+      "name": "trailing",
+      "argv": [
+        "sum",
+        "x"
+      ],
+      "stdin": "Ztrailing bytes are not read\n"
+    },
+    {
+      "name": "files",
+      "argv": [
+        "sum"
+      ],
+      "stdin_hex": "10",
+      "tree": [
+        {
+          "path": "a",
+          "kind": "file",
+          "perm": 420,
+          "text": "hello\n"
+        },
+        {
+          "path": "d",
+          "kind": "dir",
+          "perm": 493
+        }
+      ]
+    }
+  ],
+  "hidden": {
+    "max_files": 4,
+    "max_bytes": 256,
+    "max_stdin": 4
+  }
+}
