@@ -19,7 +19,8 @@ for fs in tmpfs ext4; do
     docker volume create "$vol" >/dev/null
     mount=(-v "$vol":/sandbox)
   fi
-  docker run --rm -i "${mount[@]}" riscv-env-linuxdiff < "$out/cases.json" > "$out/linux-$fs.json"
+  # no core files: qemu writes the core of a guest killed by a signal into the sandbox
+  docker run --rm -i --ulimit core=0 "${mount[@]}" riscv-env-linuxdiff < "$out/cases.json" > "$out/linux-$fs.json"
   [ $fs = tmpfs ] || docker volume rm "$vol" >/dev/null
   .lake/build/bin/envdiff check "$out/linux-$fs.json" "$@" || status=1
   echo "Linux observations: $out/linux-$fs.json"

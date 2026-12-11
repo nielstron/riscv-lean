@@ -138,7 +138,8 @@ def run_piecewise(cmd, exe, cwd, data, seed):
 import re
 
 CALL = re.compile(rb'(\d+) ([a-z_0-9]+)\(')
-RESULT = re.compile(rb' = (-?\d+|0x[0-9a-fA-F]+)(?: errno=(\d+) \([^)\n]*\))?\n')
+# a result, its errno, and what qemu adds after some results (` (oldset=[...])` of rt_sigprocmask)
+RESULT = re.compile(rb' = (-?\d+|0x[0-9a-fA-F]+)(?: errno=(\d+) \([^)\n]*\))?(?: \([a-z_]+=[^\n]*\))?\n')
 
 
 def args_end(s, i):

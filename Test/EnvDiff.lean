@@ -235,7 +235,10 @@ def callNames : List (String × Nat) := open LinuxAbi in [
   ("chdir", SYS_chdir), ("fchmodat", SYS_fchmodat), ("umask", SYS_umask), ("ioctl", SYS_ioctl),
   ("brk", SYS_brk), ("mmap", SYS_mmap), ("munmap", SYS_munmap),
   ("set_tid_address", SYS_set_tid_address), ("fcntl", SYS_fcntl), ("getpid", SYS_getpid),
-  ("gettid", SYS_gettid), ("exit", SYS_exit), ("exit_group", SYS_exit_group)]
+  ("gettid", SYS_gettid), ("exit", SYS_exit), ("exit_group", SYS_exit_group),
+  ("mprotect", SYS_mprotect), ("ppoll", SYS_ppoll), ("rt_sigaction", SYS_rt_sigaction),
+  ("rt_sigprocmask", SYS_rt_sigprocmask), ("sigaltstack", SYS_sigaltstack),
+  ("sched_getaffinity", SYS_sched_getaffinity)]
 
 def callName (nr : Nat) : String := ((callNames.find? (·.2 == nr)).map (·.1)).getD s!"#{nr}"
 
@@ -258,10 +261,13 @@ def callMatches (m : Call) (l : String × Option Int) : Bool :=
 def firstMismatch (m : Array Call) (l : List (String × Option Int)) : Nat :=
   ((m.toList.zip l).takeWhile fun (a, b) => callMatches a b).length
 
-/-- Calls whose result is `1 + k % m` for a plain choice `k` (not a menu) taken first in the call:
-the process id (`tid`), and the length of a read from stdin (`Sys.read`). -/
+/-- Calls whose result `v > 0` is given by a plain choice `k` (not a menu) taken first in the
+call, and is `v` when `k = v - 1`: the process id (`tid`), the length of a read from stdin
+(`Sys.read`), both `1 + k % m`, and the mask size of `sched_getaffinity` (`8 * (k / 8 % m + 1)`
+for a multiple of 8). -/
 def plainChoiceCalls : List Nat :=
-  [LinuxAbi.SYS_set_tid_address, LinuxAbi.SYS_getpid, LinuxAbi.SYS_gettid, LinuxAbi.SYS_read]
+  [LinuxAbi.SYS_set_tid_address, LinuxAbi.SYS_getpid, LinuxAbi.SYS_gettid, LinuxAbi.SYS_read,
+   LinuxAbi.SYS_sched_getaffinity]
 
 /-- `runIO` (`Run.lean`), also logging the system calls. `replay` checks that it ends as `runIO`
 does.
@@ -300,14 +306,14 @@ def runLog (guide : Array (String × Option Int)) :
       | (.ok (), sys) =>
         runLog guide fuel sys.m sys.w c sys.pos sys.mem (log.push (call (some (sys.m.getX 10).toInt))) set
       | (.error (f, why), sys) => (.done sys.w f why, log.push (call none), set)
-    | .error .ebreak => (.done w (.signal .SIGTRAP) "ebreak", log, set)
-    | .error .misalignedAtomic => (.done w (.signal .SIGBUS) "misaligned atomic", log, set)
+    | .error .ebreak => (.done w (w.fault .SIGTRAP) "ebreak", log, set)
+    | .error .misalignedAtomic => (.done w (w.fault .SIGBUS) "misaligned atomic", log, set)
     | .error .illegal =>
       match RV64.User.fetch s with
       | some (.csr _ _ _ _ csr, _) =>
         if externalCsr csr then (.done w (.unsupported (csrCode csr)) "external CSR", log, set)
-        else (.done w (.signal .SIGILL) "illegal instruction", log, set)
-      | _ => (.done w (.signal .SIGILL) "illegal instruction", log, set)
+        else (.done w (w.fault .SIGILL) "illegal instruction", log, set)
+      | _ => (.done w (w.fault .SIGILL) "illegal instruction", log, set)
 
 /-- `runImage`, logging the system calls, guided by Linux's calls (`runLog`) -/
 def runImageLog (P : Image) (wi : WorldInput) (guide : Array (String × Option Int)) (c : Choices)
@@ -390,9 +396,14 @@ def check (cases : List Case) (file : String) : IO UInt32 := do
   let mut compared := 0
   for t in cases do
     (← IO.getStdout).flush
+    unless t.onLinux do
+      IO.println s!"{t.name}: model only (its configuration is not set up on Linux)"; continue
     let some r := results.find? (fun r => match r.getObjValAs? String "name" with | .ok n => n == t.name | _ => false)
       | IO.println s!"{t.name}: no Linux result"; failed := failed + 1; continue
     let linux ← IO.ofExcept (parseObservation r)
+    if t.qemuDeviates && (← IO.ofExcept (parseCalls r)).isSome then
+      IO.println s!"{t.name}: not compared under qemu-user (it deviates from Linux here; see scripts/linuxvm)"
+      continue
     let model := (← t.run).map (·.1)
     let allowed := model.filterMap id |>.eraseDups
     if model.any (·.isNone) then

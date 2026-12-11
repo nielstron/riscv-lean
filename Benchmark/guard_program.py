@@ -163,7 +163,7 @@ def run_linux(cases: list[dict], workdir: Path) -> dict[str, dict]:
     """Run the cases on Linux (tmpfs) under qemu-riscv64; the observation of each, by name."""
     (workdir / "cases.json").write_text(json.dumps(cases))
     with open(workdir / "cases.json", "rb") as f:
-        r = subprocess.run(["docker", "run", "--rm", "-i", "--tmpfs", "/sandbox:exec,mode=0755", IMAGE],
+        r = subprocess.run(["docker", "run", "--rm", "-i", "--ulimit", "core=0", "--tmpfs", "/sandbox:exec,mode=0755", IMAGE],
                            stdin=f, capture_output=True)
     if r.returncode != 0:
         raise GuardError(f"the Linux run failed:\n{r.stderr.decode(errors='replace')[-1500:]}")

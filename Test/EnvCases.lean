@@ -44,6 +44,14 @@ structure Case where
   wi : WorldInput := {}
   /-- the observation the model must produce under every choice stream, if fixed by hand -/
   expect : Option Observation := none
+  /-- qemu-user deviates from Linux on this case: compare it only with a kernel (`scripts/linuxvm`) -/
+  qemuDeviates : Bool := false
+  /-- the case's configuration can be set up on Linux; when not (a small brk limit, say), the case
+  is only run in the model -/
+  onLinux : Bool := true
+
+/-- 10000 bytes of a file the Rust test copies -/
+def bigData : ByteSeq := (List.range 10000).map fun i => (i * 7 % 256).toUInt8
 
 def Case.image (t : Case) : IO Image :=
   match t.elfData, t.elf with
@@ -146,7 +154,48 @@ def cases : List Case := [
   { name := "c-excl-symowner", elf := some "Test/c/bin/excl_symowner.elf", fuel := 10000000,
     wi := { argv := [str "excl_symowner"] },
     expect := some { fs := { entries := [([], .dir 0o755), (path "link", .symlink (str "target"))], links := [] },
-                     out := [], err := [], fin := .unsupported LinuxAbi.SYS_newfstatat } }
+                     out := [], err := [], fin := .unsupported LinuxAbi.SYS_newfstatat } },
+  -- signals, ppoll, mprotect, sched_getaffinity (the system calls of a Rust std start-up)
+  { name := "c-signals", elf := some "Test/c/bin/signals.elf", fuel := 10000000,
+    wi := { argv := [str "signals"] } },
+  { name := "c-sigflags", elf := some "Test/c/bin/sigflags.elf", fuel := 10000000,
+    wi := { argv := [str "sigflags"] }, qemuDeviates := true,
+    expect := some { fs := emptyTree, out := str "0 0 flags 10000004 mask 2\n", err := [], fin := .exit 0 } },
+  { name := "c-mallocs", elf := some "Test/c/bin/mallocs.elf", fuel := 100000000,
+    wi := { argv := [str "mallocs"] } },
+  -- brk refused: mallocng reserves memory with mmap(PROT_NONE) and opens it with mprotect
+  { name := "c-mallocs-nobrk", elf := some "Test/c/bin/mallocs.elf", fuel := 100000000,
+    wi := { argv := [str "mallocs"], cfg := { brkLimit := 0 } }, onLinux := false },
+  { name := "c-mallocs-smallbrk", elf := some "Test/c/bin/mallocs.elf", fuel := 100000000,
+    wi := { argv := [str "mallocs"], cfg := { brkLimit := 20000 } }, onLinux := false },
+  { name := "c-procmisc", elf := some "Test/c/bin/procmisc.elf", fuel := 10000000,
+    wi := { argv := [str "procmisc"] } },
+  { name := "c-procmisc-stdin", elf := some "Test/c/bin/procmisc.elf", fuel := 10000000,
+    wi := { argv := [str "procmisc"], stdin := str "some input that is never read\n" } },
+  { name := "c-faults-dfl", elf := some "Test/c/bin/faults.elf", fuel := 10000000,
+    wi := { argv := [str "faults", str "dfl"] },
+    expect := some { fs := emptyTree, out := str "before\n", err := [], fin := .signal .SIGTRAP } },
+  { name := "c-faults-ign", elf := some "Test/c/bin/faults.elf", fuel := 10000000,
+    wi := { argv := [str "faults", str "ign"] },
+    expect := some { fs := emptyTree, out := str "before\n", err := [], fin := .signal .SIGTRAP } },
+  { name := "c-faults-block", elf := some "Test/c/bin/faults.elf", fuel := 10000000,
+    wi := { argv := [str "faults", str "block"] },
+    expect := some { fs := emptyTree, out := str "before\n", err := [], fin := .signal .SIGTRAP } },
+  -- the handler would run on Linux, which the model does not follow
+  { name := "c-faults-handler", elf := some "Test/c/bin/faults.elf", fuel := 10000000,
+    wi := { argv := [str "faults", str "handler"] },
+    expect := some { fs := emptyTree, out := str "before\n", err := [],
+                     fin := .unsupported (signalCode LinuxAbi.SIGTRAP) } },
+  -- a Rust std program (Benchmark/tasks/task0012): its start-up, and std's file and stream I/O
+  { name := "rust-rcat-files", elf := some "Benchmark/tasks/task0012/baseline.elf", fuel := 20000000,
+    wi := { argv := [str "rcat", str "in", str "missing", str "d", str "in"],
+            initTree := { entries := [([], .dir 0o755), (path "d", .dir 0o755),
+                                      (path "in", .file (str "hello, world\n") 0o644)], links := [] } } },
+  { name := "rust-rcat-stdin", elf := some "Benchmark/tasks/task0012/baseline.elf", fuel := 20000000,
+    wi := { argv := [str "rcat"], stdin := str "from stdin\nand more\n" } },
+  { name := "rust-rcat-big", elf := some "Benchmark/tasks/task0012/baseline.elf", fuel := 50000000,
+    wi := { argv := [str "rcat", str "-", str "big"], stdin := str "x",
+            initTree := { entries := [([], .dir 0o755), (path "big", .file bigData 0o644)], links := [] } } }
 ]
 
 /-- The proved programs are the assembled ones. -/
