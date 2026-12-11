@@ -28,6 +28,9 @@ is read from the machine state at that moment.
 * **`ppoll`** on descriptors whose state the model knows without waiting: a zero or no timeout,
   the standard streams polled for errors and hang-ups only (stdin may have hung up, a choice),
   files and directories (always ready).
+* **`sched_getaffinity`** of the process itself: the size of the kernel's CPU mask and the mask are
+  choices (they depend on the machine).
+
 Every other call, flag or argument ends the run as `unsupported`.
 -/
 
@@ -331,6 +334,33 @@ def ppoll (nr : Nat) (fds nfds tsp sigmask size : Nat) : SysM Unit := do
     writeBytes (fds + i * pollfd_size + pollfd_revents_off) (le pollfd_revents_size r)
   ret count
 
+open LinuxAbi in
+/-- `sched_getaffinity(pid, len, mask)` (`kernel/sched/syscalls.c`) of the process itself. Linux
+fails with `EINVAL` when `len` is not a multiple of 8 or `8 * len` is below the number of CPU ids,
+and otherwise copies `min(len, cpumask_size())` bytes of the mask of active CPUs the thread may run
+on. The number of CPU ids, the size of the kernel's mask (a multiple of 8) and the mask depend on
+the machine: one choice gives the size `s` (8, 16, … or more than `len`, which is `EINVAL`), one
+choice per byte the mask. Every result Linux can give is among them. -/
+def schedGetaffinity (nr : Nat) (pid : Int) (len mask : Nat) : SysM Unit := do
+  let len := len % 2 ^ 32
+  if len % 8 ≠ 0 then retErr nr .EINVAL else
+  let s := 8 * ((← choice) / 8 % (len / 8 + 1) + 1)
+  if s > len then retErr nr .EINVAL else
+  if pid < 0 then retErr nr .ESRCH else
+  if pid ≠ 0 && (← world).pid != some pid.toNat then unsupported nr "sched_getaffinity of another process"
+  let mut bytes : ByteSeq := []
+  for _ in [0:s] do
+    bytes := bytes ++ [((← choice) % 256).toUInt8]
+  writeBytes mask bytes
+  ret s
+
+/-- Every size `sched_getaffinity` may report, and `EINVAL` (a size above `len`), is the size the
+model takes for some value of its choice. -/
+theorem affinitySize_complete {len r : Nat} (h8 : r % 8 = 0) (hpos : 0 < r) (hle : r ≤ len + 8) :
+    8 * ((r - 1) / 8 % (len / 8 + 1) + 1) = r := by
+  rw [Nat.mod_eq_of_lt (by omega)]
+  omega
+
 end Sys
 
 /-- The process id, which is also the id of its only thread: chosen once (at the first query) among
@@ -558,7 +588,9 @@ def handlers (nr : Nat) : List (Nat × SysM Unit) := [
   (SYS_rt_sigprocmask, do
     rtSigprocmask nr (← argI32 0) (← argNat 1) (← argNat 2) (← argNat 3)),
   (SYS_sigaltstack, do
-    sigaltstack nr (← argNat 0) (← argNat 1))]
+    sigaltstack nr (← argNat 0) (← argNat 1)),
+  (SYS_sched_getaffinity, do
+    schedGetaffinity nr (← argI32 0) (← argNat 1) (← argNat 2))]
 
 /-- Execute the `ecall` at `pc`. -/
 def doSyscall : SysM Unit := do

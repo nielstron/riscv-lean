@@ -141,6 +141,10 @@ or a situation that ends the run as `unsupported` before the model would claim a
   Linux maps only as the stack grows. `mprotect` of a range not covered by the regions, meeting the
   stack region, or adding `PROT_EXEC` where it was not, is unsupported.
 
+## S4. `sched_getaffinity` of another process
+
+* `pid` other than 0 and the process's own id (once the program has learned it) is unsupported;
+  a negative one is `ESRCH`.
 -/
 
 namespace RV64.User.Env
