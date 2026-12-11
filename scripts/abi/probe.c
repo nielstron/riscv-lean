@@ -20,6 +20,22 @@
 #include <linux/elf.h>
 #include <linux/auxvec.h>
 #include <asm/hwcap.h>
+#include <linux/signal.h>
+#include <asm/poll.h>
+#include <linux/time_types.h>
+#include <asm/sigcontext.h>
+#include <asm/ucontext.h>
+#include <asm/siginfo.h>
+
+/* the kernel's struct sigaction is the UAPI one when the architecture has no SA_RESTORER
+   (include/linux/signal_types.h); riscv has none */
+#ifdef SA_RESTORER
+#error "SA_RESTORER: the kernel's struct sigaction has an sa_restorer field"
+#endif
+
+/* arch/riscv/kernel/signal.c: the signal frame (CONFIG_MMU), whose size without vector state
+   bounds the size of an alternate signal stack (sigaltstack_size_valid) */
+struct rt_sigframe { struct siginfo info; struct ucontext uc; };
 
 /* include/linux/dirent.h and include/linux/fs_types.h are kernel-internal (not UAPI); they are
    included from the pinned kernel source with the kernel's type names. */
@@ -73,6 +89,7 @@ void probe(void) {
   SYM(PROT_READ, PROT_READ); SYM(PROT_WRITE, PROT_WRITE); SYM(PROT_EXEC, PROT_EXEC);
   SYM(MAP_PRIVATE, MAP_PRIVATE); SYM(MAP_ANONYMOUS, MAP_ANONYMOUS); SYM(MAP_FIXED, MAP_FIXED);
   SYM(TIOCGWINSZ, TIOCGWINSZ); SYM(UIO_MAXIOV, UIO_MAXIOV); SYM(PATH_MAX, PATH_MAX);
+  SYM(NAME_MAX, NAME_MAX);
   SYM(ARG_MAX, ARG_MAX); SYM(_STK_LIM, _STK_LIM);
 
   /* signals */
@@ -140,4 +157,34 @@ void probe(void) {
   OFF(linux_dirent64, d_type);
   SYM(linux_dirent64_d_name_off, __builtin_offsetof(struct linux_dirent64, d_name));
   SYM(dirent_align, sizeof(u64));
+
+  /* signals, polling, CPU affinity, memory protection (the system calls of a Rust std start-up) */
+  SYM(SYS_ppoll, __NR_ppoll); SYM(SYS_rt_sigaction, __NR_rt_sigaction);
+  SYM(SYS_rt_sigprocmask, __NR_rt_sigprocmask); SYM(SYS_sigaltstack, __NR_sigaltstack);
+  SYM(SYS_mprotect, __NR_mprotect); SYM(SYS_sched_getaffinity, __NR_sched_getaffinity);
+  SYM(PROT_NONE, PROT_NONE); SYM(PROT_SEM, PROT_SEM); SYM(PROT_GROWSDOWN, PROT_GROWSDOWN);
+  SYM(PROT_GROWSUP, PROT_GROWSUP); SYM(MAP_STACK, MAP_STACK);
+  SYM(POLLIN, POLLIN); SYM(POLLPRI, POLLPRI); SYM(POLLOUT, POLLOUT); SYM(POLLERR, POLLERR);
+  SYM(POLLHUP, POLLHUP); SYM(POLLNVAL, POLLNVAL); SYM(POLLRDNORM, POLLRDNORM);
+  SYM(POLLRDBAND, POLLRDBAND); SYM(POLLWRNORM, POLLWRNORM); SYM(POLLWRBAND, POLLWRBAND);
+  SYM(pollfd_size, sizeof(struct pollfd));
+  OFF(pollfd, fd); OFF(pollfd, events); OFF(pollfd, revents);
+  SYM(__kernel_timespec_size, sizeof(struct __kernel_timespec));
+  OFF(__kernel_timespec, tv_sec); OFF(__kernel_timespec, tv_nsec);
+  SYM(INR_OPEN_CUR, INR_OPEN_CUR);
+  SYM(SIGKILL, SIGKILL); SYM(SIGSTOP, SIGSTOP); SYM(_NSIG, _NSIG);
+  SYM(SIG_BLOCK, SIG_BLOCK); SYM(SIG_UNBLOCK, SIG_UNBLOCK); SYM(SIG_SETMASK, SIG_SETMASK);
+  SYM(SIG_DFL, SIG_DFL); SYM(SIG_IGN, SIG_IGN);
+  SYM(SA_NOCLDSTOP, SA_NOCLDSTOP); SYM(SA_NOCLDWAIT, SA_NOCLDWAIT); SYM(SA_SIGINFO, SA_SIGINFO);
+  SYM(SA_ONSTACK, SA_ONSTACK); SYM(SA_RESTART, SA_RESTART); SYM(SA_NODEFER, SA_NODEFER);
+  SYM(SA_RESETHAND, SA_RESETHAND); SYM(SA_EXPOSE_TAGBITS, SA_EXPOSE_TAGBITS);
+  SYM(SA_UNSUPPORTED, SA_UNSUPPORTED);
+  SYM(sigset_t_size, sizeof(sigset_t));
+  SYM(sigaction_size, sizeof(struct sigaction));
+  OFF(sigaction, sa_handler); OFF(sigaction, sa_flags); OFF(sigaction, sa_mask);
+  SYM(SS_ONSTACK, SS_ONSTACK); SYM(SS_DISABLE, SS_DISABLE); SYM(SS_AUTODISARM, SS_AUTODISARM);
+  SYM(MINSIGSTKSZ, MINSIGSTKSZ);
+  SYM(stack_t_size, sizeof(stack_t));
+  OFF(sigaltstack, ss_sp); OFF(sigaltstack, ss_flags); OFF(sigaltstack, ss_size);
+  SYM(rt_sigframe_size, sizeof(struct rt_sigframe));
 }
