@@ -25,6 +25,9 @@ is read from the machine state at that moment.
   `exit`/`exit_group`.
 * **Signals** (`Signals.lean`): `rt_sigaction`, `rt_sigprocmask`, `sigaltstack` keep and return the
   signal state; no signal is ever delivered.
+* **`ppoll`** on descriptors whose state the model knows without waiting: a zero or no timeout,
+  the standard streams polled for errors and hang-ups only (stdin may have hung up, a choice),
+  files and directories (always ready).
 Every other call, flag or argument ends the run as `unsupported`.
 -/
 
@@ -280,6 +283,54 @@ def mprotect (nr : Nat) (addr len prot : Nat) : SysM Unit := do
   modifyWorld fun w => { w with regions := carve w.regions addr hi ++ [perm] }
   ret 0
 
+open LinuxAbi in
+/-- `ppoll(fds, nfds, tsp, sigmask, sigsetsize)` (`fs/select.c`). Each entry's `revents` is what
+`do_pollfd` computes: 0 for a negative fd, `POLLNVAL` for one that is not open; for a regular file
+or a directory (no `poll` operation) the requested events among `DEFAULT_POLLMASK`. The standard
+streams are pipes whose state the model does not know, so only `POLLERR`/`POLLHUP` may be asked of
+them (other events are unsupported): stdout and stderr have a reader that reads to the end (never
+`POLLERR`), stdin may have lost its writer (`POLLHUP`, a menu choice, as the writer may close it at
+any time). Supported timeouts: none and zero; a call that would wait (no entry ready and no zero
+timeout) is unsupported, and so is a nonzero timeout, whose remaining time Linux writes back. The
+signal mask is installed only for the call and no signal is delivered, so it has no effect.
+`nfds` up to `INR_OPEN_CUR` (the default `RLIMIT_NOFILE`, below which the limit is assumed not to
+be set) is modeled, larger is unsupported. -/
+def ppoll (nr : Nat) (fds nfds tsp sigmask size : Nat) : SysM Unit := do
+  let mut zero := false
+  if tsp ≠ 0 then
+    checkAccess (·.r) tsp __kernel_timespec_size
+    let sec ← readLE (tsp + __kernel_timespec_tv_sec_off) __kernel_timespec_tv_sec_size
+    let nsec ← readLE (tsp + __kernel_timespec_tv_nsec_off) __kernel_timespec_tv_nsec_size
+    -- `timespec64_valid`: a negative `tv_sec`, or `tv_nsec` (as unsigned) of a second or more
+    if sec ≥ 2 ^ 63 ∨ nsec ≥ 1000000000 then retErr nr .EINVAL; return
+    zero := sec = 0 ∧ nsec = 0
+  if sigmask ≠ 0 then
+    if size ≠ sigset_t_size then retErr nr .EINVAL; return
+    checkAccess (·.r) sigmask sigset_t_size
+  if tsp ≠ 0 ∧ !zero then unsupported nr "ppoll with a nonzero timeout"
+  let nfds := nfds % 2 ^ 32
+  if nfds > INR_OPEN_CUR then unsupported nr "ppoll of more than INR_OPEN_CUR descriptors"
+  checkAccess (·.r) fds (nfds * pollfd_size)
+  let pps := lookup_per_process_state (← os) pid1
+  let mut revents : List Nat := []
+  for i in [0:nfds] do
+    let e := fds + i * pollfd_size
+    let fd : Int := (BitVec.ofNat 32 (← readLE (e + pollfd_fd_off) pollfd_fd_size)).toInt
+    let events ← readLE (e + pollfd_events_off) pollfd_events_size
+    let r ← if fd < 0 then pure 0
+      else if (fmap_lookup pps.pps_fd_table (.FD fd.toNat)).isNone then pure POLLNVAL
+      else if ← isStream fd.toNat then do
+        unless clearBits events (POLLERR ||| POLLHUP ||| POLLNVAL) = 0 do
+          unsupported nr "ppoll of a standard stream for data"
+        if fd = 0 then pick [0, POLLHUP] nr "stdin hang-up" else pure 0
+      else pure (events &&& (POLLIN ||| POLLOUT ||| POLLRDNORM ||| POLLWRNORM))
+    revents := revents ++ [r]
+  let count := (revents.filter (· ≠ 0)).length
+  if count = 0 ∧ !zero then unsupported nr "ppoll would wait"
+  for (r, i) in revents.zipIdx do
+    writeBytes (fds + i * pollfd_size + pollfd_revents_off) (le pollfd_revents_size r)
+  ret count
+
 end Sys
 
 /-- The process id, which is also the id of its only thread: chosen once (at the first query) among
@@ -500,6 +551,8 @@ def handlers (nr : Nat) : List (Nat × SysM Unit) := [
   (SYS_exit_group, do finish (.exit ((← argNat 0) % 256).toUInt8) "exit_group"),
   (SYS_mprotect, do
     mprotect nr (← argNat 0) (← argNat 1) (← argNat 2)),
+  (SYS_ppoll, do
+    ppoll nr (← argNat 0) (← argNat 1) (← argNat 2) (← argNat 3) (← argNat 4)),
   (SYS_rt_sigaction, do
     rtSigaction nr (← argI32 0) (← argNat 1) (← argNat 2) (← argNat 3)),
   (SYS_rt_sigprocmask, do

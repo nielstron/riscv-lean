@@ -120,6 +120,18 @@ or a situation that ends the run as `unsupported` before the model would claim a
 * **Evidence:** `Test/c/faults.c` (`c-faults-*`: default, ignored and blocked `SIGTRAP` kill the
   process on Linux; a handler runs), `Test/c/signals.c`, `Test/c/sigflags.c`.
 
+## S2. `ppoll` that would wait
+
+* **Linux:** `ppoll` waits until an entry is ready, the timeout expires or a signal arrives, and
+  writes the remaining time back into a nonzero timeout.
+* **Model:** only calls whose result is known without waiting: no timeout or a zero one, with
+  the standard streams polled for `POLLERR`/`POLLHUP` only (stdin's hang-up is a choice: its
+  writer may close it at any time), and files and directories, which are always ready. A call
+  with no ready entry and no zero timeout, a nonzero timeout, or a standard stream polled for data
+  is unsupported.
+* **Assumption:** `RLIMIT_NOFILE` is at least `nfds` when `nfds ≤ INR_OPEN_CUR` (1024, Linux's
+  default); larger `nfds` is unsupported. (As the stack size, the model takes the default limits.)
+
 ## S3. `mprotect` of memory the model does not know
 
 * **Linux:** `mprotect` fails with `ENOMEM` over a hole, and `EACCES` when a memory-deny-write-
