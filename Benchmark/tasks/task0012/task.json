@@ -1,0 +1,30 @@
+{
+  "id": "task0012",
+  "tier": 3,
+  "description": "rcat: a small cat in Rust (src/main.rs, std only). It copies each file named in argv to stdout in order, or stdin when there is no argument (\"-\" also names stdin), through a 4096-byte buffer. A file that cannot be opened or read is reported on stderr as \"rcat: NAME: ERROR\" (std's io::Error text) and the run continues; at the end it writes \"rcat: N bytes\" (the total copied) to stderr and exits with 1 if any file failed, else 0. Built with the Rust toolchain alone as a static, non-PIE executable for riscv64gc-unknown-linux-musl (rustc 1.95.0, opt-level 2, panic=abort; build.sh). Its start-up is Rust std's on musl: ppoll of fds 0-2, SIGPIPE ignored, a stack-overflow handler on an alternate signal stack (rt_sigaction, sigaltstack, mmap with MAP_STACK, mprotect, rt_sigprocmask), then musl's malloc (brk, mmap). A submission may, for example, copy with larger reads or without std's formatting machinery.",
+  "namespace": "Benchmark.Task0012",
+  "kind": "elf",
+  "baseline": "baseline.elf",
+  "fuel": 100000000,
+  "heartbeat_budget": 4000000,
+  "public_inputs": [
+    {"name": "stdin-empty", "argv": ["rcat"], "stdin": ""},
+    {"name": "stdin", "argv": ["rcat"], "stdin": "from stdin\nsecond line\n"},
+    {"name": "one", "argv": ["rcat", "in"], "stdin": "",
+     "tree": [{"path": "in", "kind": "file", "perm": 420, "text": "hello, world\n"}]},
+    {"name": "errors", "argv": ["rcat", "in", "missing", "d", "unreadable", "in"], "stdin": "",
+     "tree": [{"path": "in", "kind": "file", "perm": 420, "text": "hello, world\n"},
+              {"path": "d", "kind": "dir", "perm": 493},
+              {"path": "unreadable", "kind": "file", "perm": 0, "text": "secret"}]},
+    {"name": "mixed", "argv": ["rcat", "a", "-", "b"], "stdin": "the middle\n",
+     "tree": [{"path": "a", "kind": "file", "perm": 420, "random": 5000, "seed": 12},
+              {"path": "b", "kind": "file", "perm": 420, "random": 4096, "seed": 13}]},
+    {"name": "binary", "argv": ["rcat", "big"], "stdin": "",
+     "tree": [{"path": "big", "kind": "file", "perm": 420, "random": 20000, "seed": 7}]}
+  ],
+  "hidden": {
+    "max_files": 3,
+    "max_bytes": 16385,
+    "max_stdin": 1024
+  }
+}

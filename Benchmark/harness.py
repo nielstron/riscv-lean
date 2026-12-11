@@ -238,11 +238,15 @@ def gen_check_file(task: Task, submission: bytes, proof_src: str) -> str:
             f'#eval match RV64.User.Env.Image.ofElf (RV64.User.Env.bytesOfHex {ns}.{p}Hex) with\n'
             f'  | .ok _ => "{p} loads: ok" | .error e => "{p} loads: " ++ e'
             for p in ("baseline", "submission")) + "\n"
+    # A large executable's hex literal is a long chain of `++` that the elaborator follows
+    # recursively: raise the recursion limit for it (only then, so that other files are unchanged).
+    parts = max(len(task.baseline), len(submission)) * 2 // 128
+    rec = f"set_option maxRecDepth {8 * parts + 4096}\n" if parts > 2048 else ""
     return f"""import {header}
 
 -- Proof-check budget (the submitter cannot raise this: `set_option` is a banned token).
 set_option maxHeartbeats {task.heartbeat_budget}
-set_option linter.unusedSimpArgs false
+{rec}set_option linter.unusedSimpArgs false
 
 -- ===== canonical obligation (benchmark-generated, trusted) =====
 {gen_obligation(task, submission)}
