@@ -1,0 +1,32 @@
+{
+  "id": "task0008",
+  "tier": 3,
+  "description": "checksum: opens the file \"in\" read-only and exits with the sum of its bytes, mod 256, reading it one byte at a time (src/checksum.c). It exits with 255 if the open fails and with 254 if a read fails (for example when \"in\" is a directory). It writes nothing. The program is built at -O0 so the loop stays a loop, with zig cc, and linked with ld.lld against the C library and start files of the pinned Alpine toolchain (build.sh). A submission may, for example, read the file in larger chunks.",
+  "namespace": "Benchmark.Task0008",
+  "kind": "elf",
+  "baseline": "baseline.elf",
+  "fuel": 1000000,
+  "heartbeat_budget": 4000000,
+  "public_inputs": [
+    {"name": "missing", "argv": ["checksum"], "stdin": ""},
+    {"name": "empty", "argv": ["checksum"], "stdin": "",
+     "tree": [{"path": "in", "kind": "file", "perm": 420, "text": ""}]},
+    {"name": "few", "argv": ["checksum"], "stdin": "",
+     "tree": [{"path": "in", "kind": "file", "perm": 420, "hex": "0102fffe"}]},
+    {"name": "random200", "argv": ["checksum"], "stdin": "",
+     "tree": [{"path": "in", "kind": "file", "perm": 420, "random": 200, "seed": 8}]},
+    {"name": "dir", "argv": ["checksum"], "stdin": "",
+     "tree": [{"path": "in", "kind": "dir", "perm": 493}]},
+    {"name": "unreadable", "argv": ["checksum"], "stdin": "",
+     "tree": [{"path": "in", "kind": "file", "perm": 0, "text": "secret"}]},
+    {"name": "others", "argv": ["checksum", "in"], "stdin": "ab",
+     "tree": [{"path": "in", "kind": "file", "perm": 420, "text": "hello, world\n"},
+              {"path": "d", "kind": "dir", "perm": 493},
+              {"path": "d/in", "kind": "file", "perm": 420, "text": "not this one"}]}
+  ],
+  "hidden": {
+    "max_files": 3,
+    "max_bytes": 256,
+    "max_stdin": 4
+  }
+}

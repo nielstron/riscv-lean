@@ -1,0 +1,122 @@
+{
+  "id": "task0007",
+  "tier": 3,
+  "description": "save: reads one byte n from standard input (n = 0 if there is none), creates the file \"out\" in the current directory (open with O_WRONLY|O_CREAT|O_TRUNC, mode 0644; if that fails it exits with 1), writes n stars to it, one write(2) call per star, closes it and exits with 0 (src/save.c). The program is built at -O0 so the loop stays a loop, with zig cc, and linked with ld.lld against the C library and start files of the pinned Alpine toolchain (build.sh). The obligation compares the final file tree too. A submission may, for example, write the stars with one call.",
+  "namespace": "Benchmark.Task0007",
+  "kind": "elf",
+  "baseline": "baseline.elf",
+  "fuel": 1000000,
+  "heartbeat_budget": 4000000,
+  "public_inputs": [
+    {
+      "name": "empty",
+      "argv": [
+        "save"
+      ],
+      "stdin": ""
+    },
+    {
+      "name": "zero",
+      "argv": [
+        "save"
+      ],
+      "stdin_hex": "00"
+    },
+    {
+      "name": "one",
+      "argv": [
+        "save"
+      ],
+      "stdin_hex": "01"
+    },
+    {
+      "name": "hundred",
+      "argv": [
+        "save"
+      ],
+      "stdin_hex": "64"
+    },
+    {
+      "name": "max",
+      "argv": [],
+      "stdin_hex": "ff"
+    },
+    {
+      "name": "trailing",
+      "argv": [
+        "save",
+        "x"
+      ],
+      "stdin": "Ztrailing bytes are not read\n"
+    },
+    {
+      "name": "old-file",
+      "argv": [
+        "save"
+      ],
+      "stdin_hex": "03",
+      "tree": [
+        {
+          "path": "out",
+          "kind": "file",
+          "perm": 420,
+          "text": "old contents, longer than three bytes\n"
+        }
+      ]
+    },
+    {
+      "name": "old-file-empty-input",
+      "argv": [
+        "save"
+      ],
+      "stdin": "",
+      "tree": [
+        {
+          "path": "out",
+          "kind": "file",
+          "perm": 420,
+          "text": "old\n"
+        }
+      ]
+    },
+    {
+      "name": "out-is-dir",
+      "argv": [
+        "save"
+      ],
+      "stdin_hex": "05",
+      "tree": [
+        {
+          "path": "out",
+          "kind": "dir",
+          "perm": 493
+        }
+      ]
+    },
+    {
+      "name": "other-files",
+      "argv": [
+        "save"
+      ],
+      "stdin_hex": "10",
+      "tree": [
+        {
+          "path": "a",
+          "kind": "file",
+          "perm": 420,
+          "text": "hello\n"
+        },
+        {
+          "path": "d",
+          "kind": "dir",
+          "perm": 493
+        }
+      ]
+    }
+  ],
+  "hidden": {
+    "max_files": 3,
+    "max_bytes": 64,
+    "max_stdin": 4
+  }
+}
