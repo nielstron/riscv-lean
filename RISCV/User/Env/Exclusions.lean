@@ -120,6 +120,15 @@ or a situation that ends the run as `unsupported` before the model would claim a
 * **Evidence:** `Test/c/faults.c` (`c-faults-*`: default, ignored and blocked `SIGTRAP` kill the
   process on Linux; a handler runs), `Test/c/signals.c`, `Test/c/sigflags.c`.
 
+## S3. `mprotect` of memory the model does not know
+
+* **Linux:** `mprotect` fails with `ENOMEM` over a hole, and `EACCES` when a memory-deny-write-
+  execute policy (inherited through `prctl(PR_SET_MDWE)`) or a security module refuses to make
+  memory executable.
+* **Model:** the regions of the model are mapped on Linux too, except the stack region, which
+  Linux maps only as the stack grows. `mprotect` of a range not covered by the regions, meeting the
+  stack region, or adding `PROT_EXEC` where it was not, is unsupported.
+
 -/
 
 namespace RV64.User.Env

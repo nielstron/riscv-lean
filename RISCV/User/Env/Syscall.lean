@@ -20,7 +20,9 @@ is read from the machine state at that moment.
   fd below 3 still points there, it is the corresponding stream, handled here: stdin is a pipe
   (`read` returns between 1 byte and what is asked and available, a choice), stdout and stderr
   accumulate everything written. Other operations on the streams are unsupported.
-* **Memory:** `brk`, anonymous private `mmap`/`munmap`; `exit`/`exit_group`.
+* **Memory:** `brk`, anonymous private `mmap`/`munmap` (`MAP_STACK` is accepted: it only
+  disables transparent huge pages), `mprotect` of memory the model knows to be mapped;
+  `exit`/`exit_group`.
 * **Signals** (`Signals.lean`): `rt_sigaction`, `rt_sigprocmask`, `sigaltstack` keep and return the
   signal state; no signal is ever delivered.
 Every other call, flag or argument ends the run as `unsupported`.
@@ -250,6 +252,34 @@ def munmap (nr : Nat) (addr len : Nat) : SysM Unit := do
   modifyWorld fun w => { w with regions := carve w.regions addr (addr + pageUp len) }
   ret 0
 
+open LinuxAbi in
+/-- `mprotect(addr, len, prot)` (`mm/mprotect.c`, `do_mprotect_pkey`): the pages get exactly the
+permissions of `prot`. Only memory the model knows to be mapped as Linux maps it is changed: the
+range must lie in the regions and not in the stack region, whose lower part Linux maps only as the
+stack grows (elsewhere Linux may fail with `ENOMEM`: unsupported). Adding `PROT_EXEC` is
+unsupported, since an inherited memory-deny-write-execute policy or a security module may refuse it
+(`EACCES`). `PROT_GROWSDOWN`/`PROT_GROWSUP` are unsupported. As for `mmap`, a write-only page is
+write-only in the model (riscv Linux maps it readable too, so the model is the stricter one). -/
+def mprotect (nr : Nat) (addr len prot : Nat) : SysM Unit := do
+  let grows := prot &&& (PROT_GROWSDOWN ||| PROT_GROWSUP)
+  if grows = PROT_GROWSDOWN ||| PROT_GROWSUP then retErr nr .EINVAL else
+  if grows != 0 then unsupported nr "mprotect with PROT_GROWSDOWN or PROT_GROWSUP"
+  if addr % pageSize != 0 then retErr nr .EINVAL else
+  if len = 0 then ret 0 else
+  let hi := addr + pageUp len
+  if hi ≥ 2 ^ 64 then retErr nr .ENOMEM else
+  let rwx := PROT_READ ||| PROT_WRITE ||| PROT_EXEC
+  if prot ||| (rwx ||| PROT_SEM) != rwx ||| PROT_SEM then retErr nr .EINVAL else
+  let w ← world
+  if addr < stackTop && stackTop - stackSize < hi then unsupported nr "mprotect in the stack region"
+  unless SysM.inRegions w.regions (fun _ => true) addr (hi - addr) do
+    unsupported nr "mprotect of memory the model does not know to be mapped"
+  if prot &&& PROT_EXEC != 0 && !SysM.inRegions w.regions (·.x) addr (hi - addr) then
+    unsupported nr "mprotect adding PROT_EXEC"
+  let perm : Region := ⟨addr, hi, prot &&& PROT_READ != 0, prot &&& PROT_WRITE != 0, prot &&& PROT_EXEC != 0⟩
+  modifyWorld fun w => { w with regions := carve w.regions addr hi ++ [perm] }
+  ret 0
+
 end Sys
 
 /-- The process id, which is also the id of its only thread: chosen once (at the first query) among
@@ -419,8 +449,9 @@ def handlers (nr : Nat) : List (Nat × SysM Unit) := [
   (SYS_brk, do
     brk nr (← argNat 0)
 ),
-  (SYS_mmap, do
-    mmap nr (← argNat 0) (← argNat 1) ((← argNat 2) % 2 ^ 32) ((← argNat 3) % 2 ^ 32) (← argFd 4)
+  (SYS_mmap, do -- MAP_STACK only marks the mapping as not to be backed by huge pages
+    let flags := (← argNat 3) % 2 ^ 32
+    mmap nr (← argNat 0) (← argNat 1) ((← argNat 2) % 2 ^ 32) (flags ^^^ (flags &&& MAP_STACK)) (← argFd 4)
 ),
   (SYS_munmap, do
     munmap nr (← argNat 0) (← argNat 1)
@@ -467,6 +498,8 @@ def handlers (nr : Nat) : List (Nat × SysM Unit) := [
   (SYS_getpid, do ret (← tid)),
   (SYS_exit, do finish (.exit ((← argNat 0) % 256).toUInt8) "exit"),
   (SYS_exit_group, do finish (.exit ((← argNat 0) % 256).toUInt8) "exit_group"),
+  (SYS_mprotect, do
+    mprotect nr (← argNat 0) (← argNat 1) (← argNat 2)),
   (SYS_rt_sigaction, do
     rtSigaction nr (← argI32 0) (← argNat 1) (← argNat 2) (← argNat 3)),
   (SYS_rt_sigprocmask, do
