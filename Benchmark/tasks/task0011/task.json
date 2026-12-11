@@ -1,0 +1,31 @@
+{
+  "id": "task0011",
+  "tier": 3,
+  "description": "hd: a hexdump filter (src/hd.c). For each file named on the command line (\"-\" or no argument: standard input) it prints the bytes in lines of 16 as `hexdump -C` does (offset, the bytes in hex in two groups of eight, the printable bytes as text, through printf and putchar on a buffered stdout), then the length. A file that cannot be opened or read is reported on standard error and makes the exit status 1. The hex digits of a byte come from hex2, which is entered through a two-byte jump in an execute-only page of its own that holds two implementations (src/patch.S, src/patch.ld); the baseline jumps to hex2_base (src/hex2_base.c, a comparison per nibble). Built at -O2 with zig cc and linked with ld.lld against the C library and start files of the pinned Alpine toolchain (build.sh). A submission may, for example, select the branch-free implementation hex2_opt that is already in the page.",
+  "namespace": "Benchmark.Task0011",
+  "kind": "elf",
+  "baseline": "baseline.elf",
+  "fuel": 5000000,
+  "heartbeat_budget": 4000000,
+  "public_inputs": [
+    {"name": "stdin_empty", "argv": ["hd"], "stdin": ""},
+    {"name": "stdin_hello", "argv": ["hd"], "stdin": "hello, world\n"},
+    {"name": "stdin_16", "argv": ["hd"], "stdin": "0123456789abcdef"},
+    {"name": "stdin_17", "argv": ["hd", "-"], "stdin": "0123456789abcdefg"},
+    {"name": "all_bytes", "argv": ["hd", "all"], "stdin": "",
+     "tree": [{"path": "all", "kind": "file", "perm": 420, "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"}]},
+    {"name": "files", "argv": ["hd", "a", "missing", "-", "b"], "stdin": "from stdin",
+     "tree": [{"path": "a", "kind": "file", "perm": 420, "random": 40, "seed": 11},
+              {"path": "b", "kind": "file", "perm": 420, "text": ""}]},
+    {"name": "dir", "argv": ["hd", "d", "a"], "stdin": "",
+     "tree": [{"path": "d", "kind": "dir", "perm": 493},
+              {"path": "a", "kind": "file", "perm": 420, "text": "after the directory\n"}]},
+    {"name": "unreadable", "argv": ["hd", "secret"], "stdin": "",
+     "tree": [{"path": "secret", "kind": "file", "perm": 0, "text": "secret"}]}
+  ],
+  "hidden": {
+    "max_files": 3,
+    "max_bytes": 300,
+    "max_stdin": 100
+  }
+}
