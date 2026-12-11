@@ -10,7 +10,9 @@ A program interacts with the world only through `ecall`. This module fixes what 
 * the file system, as the state of the SibylFS model (`Sibyl.dh_os_state`, Linux mode, one process);
 * stdin (the remaining bytes of a pipe), and stdout/stderr (accumulated bytes);
 * the address-space bookkeeping the kernel does for the program (`brk`, anonymous `mmap`, the mapped
-  regions and their permissions).
+  regions and their permissions);
+* the signal state the program sets (actions, blocked mask, alternate stack), which is never used
+  to deliver a signal (`Signals.lean`).
 
 and what is *observed* of a finished run (`Observation`): the final file-system tree, stdout, stderr
 and how the run ended. Registers, memory, timing and the sequence of system calls are not observed.
@@ -72,6 +74,37 @@ structure Config where
   gid : Nat := 1000
   /-- largest `brk` growth allowed, in bytes. -/
   brkLimit : Nat := 1 <<< 30
+  /-- The signal state the process inherits through `execve` from whoever started it
+  (`Signals.lean`): the signals whose disposition is `SIG_IGN` (bit `n - 1` for signal `n`;
+  `execve` keeps ignored signals ignored and resets every other action to `SIG_DFL` with no flags
+  and an empty mask, `flush_signal_handlers`), -/
+  sigIgnored : Nat := 0
+  /-- the blocked-signal mask (kept by `execve`), -/
+  sigBlocked : Nat := 0
+  /-- and the flags of the alternate signal stack (`execve` clears its address and size but not
+  its flags, `begin_new_exec`). -/
+  ssFlags : Nat := LinuxAbi.SS_DISABLE
+  deriving Repr
+
+/-- A signal action as `rt_sigaction` stores it: handler (`SIG_DFL`, `SIG_IGN` or an address),
+flags, and the mask (one 64-bit word, bit `n - 1` for signal `n`). -/
+structure SigAction where
+  handler : Nat
+  flags : Nat
+  mask : Nat
+  deriving DecidableEq, Repr
+
+/-- The signal state the program has set (`Signals.lean`). No signal is ever delivered in the
+model; the state is kept so that the calls return what Linux returns, and so that a fault the
+program handles is not mistaken for the end of the run (`World.fault`). `none` and missing entries
+mean: as inherited (`Config`). -/
+structure SigState where
+  /-- the actions set with `rt_sigaction`, by signal number, latest first -/
+  actions : List (Nat × SigAction) := []
+  /-- the blocked-signal mask -/
+  blocked : Option Nat := none
+  /-- the alternate signal stack: `(ss_sp, ss_size, ss_flags)` -/
+  altstack : Option (Nat × Nat × Nat) := none
   deriving Repr
 
 structure World where
@@ -93,6 +126,8 @@ structure World where
   menu size, length of `out`, length of `err`), latest first. Used to search the choices. -/
   picks : List (Nat × Nat × Nat × Nat) := []
   cfg : Config := {}
+  /-- signal actions, mask and alternate stack, where the program changed them -/
+  sig : SigState := {}
 
 /-! ## Observing the file system -/
 

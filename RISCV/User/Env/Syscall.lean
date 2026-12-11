@@ -1,5 +1,6 @@
 import RISCV.User.Env.Abi
 import RISCV.User.Env.Confine
+import RISCV.User.Env.Signals
 
 /-!
 # `doSyscall`: one `ecall`
@@ -20,7 +21,8 @@ is read from the machine state at that moment.
   (`read` returns between 1 byte and what is asked and available, a choice), stdout and stderr
   accumulate everything written. Other operations on the streams are unsupported.
 * **Memory:** `brk`, anonymous private `mmap`/`munmap`; `exit`/`exit_group`.
-
+* **Signals** (`Signals.lean`): `rt_sigaction`, `rt_sigprocmask`, `sigaltstack` keep and return the
+  signal state; no signal is ever delivered.
 Every other call, flag or argument ends the run as `unsupported`.
 -/
 
@@ -464,7 +466,13 @@ def handlers (nr : Nat) : List (Nat × SysM Unit) := [
   (SYS_gettid, do ret (← tid)),
   (SYS_getpid, do ret (← tid)),
   (SYS_exit, do finish (.exit ((← argNat 0) % 256).toUInt8) "exit"),
-  (SYS_exit_group, do finish (.exit ((← argNat 0) % 256).toUInt8) "exit_group")]
+  (SYS_exit_group, do finish (.exit ((← argNat 0) % 256).toUInt8) "exit_group"),
+  (SYS_rt_sigaction, do
+    rtSigaction nr (← argI32 0) (← argNat 1) (← argNat 2) (← argNat 3)),
+  (SYS_rt_sigprocmask, do
+    rtSigprocmask nr (← argI32 0) (← argNat 1) (← argNat 2) (← argNat 3)),
+  (SYS_sigaltstack, do
+    sigaltstack nr (← argNat 0) (← argNat 1))]
 
 /-- Execute the `ecall` at `pc`. -/
 def doSyscall : SysM Unit := do

@@ -94,7 +94,9 @@ def record (s s' : State) (M : Mem) : Mem :=
           M.write (a.addr + k) (s'.mem (BitVec.ofNat 64 (a.addr + k))).toNat.toUInt8) M
       else M) M
 
-/-- Run with fuel; `M` is the memory (`s.mem = M.read`), `pos` the position in the choice stream. -/
+/-- Run with fuel; `M` is the memory (`s.mem = M.read`), `pos` the position in the choice stream.
+A fault (`ebreak`, an illegal instruction, a misaligned atomic) kills the process with its signal,
+unless the program installed a handler for that signal (`World.fault`, `Signals.lean`). -/
 def runIO : Nat → State → World → Choices → Nat → Mem → RunResult
   | 0, _, _, _, _, _ => .timeout
   | fuel + 1, s, w, c, pos, M =>
@@ -107,14 +109,14 @@ def runIO : Nat → State → World → Choices → Nat → Mem → RunResult
       match ((doSyscall.run c).run).run ⟨s, w, pos, M⟩ with
       | (.ok (), sys) => runIO fuel sys.m sys.w c sys.pos sys.mem
       | (.error (f, why), sys) => .done sys.w f why
-    | .error .ebreak => .done w (.signal .SIGTRAP) "ebreak"
-    | .error .misalignedAtomic => .done w (.signal .SIGBUS) "misaligned atomic"
+    | .error .ebreak => .done w (w.fault .SIGTRAP) "ebreak"
+    | .error .misalignedAtomic => .done w (w.fault .SIGBUS) "misaligned atomic"
     | .error .illegal =>
       match fetch s with
       | some (.csr _ _ _ _ csr, _) =>
         if externalCsr csr then .done w (.unsupported (csrCode csr)) "external CSR"
-        else .done w (.signal .SIGILL) "illegal instruction"
-      | _ => .done w (.signal .SIGILL) "illegal instruction"
+        else .done w (w.fault .SIGILL) "illegal instruction"
+      | _ => .done w (w.fault .SIGILL) "illegal instruction"
 
 /-! ## Programs and the initial state -/
 

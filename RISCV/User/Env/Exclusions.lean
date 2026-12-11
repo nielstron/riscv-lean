@@ -95,6 +95,31 @@ rest of the call stays modeled.
   (tmpfs and ext4) and `ENOENT` in the model.
 * **Predicate:** a path argument, or the target of a symbolic link being created, with a component
   longer than `NAME_MAX`.
+
+# Process-level exclusions
+
+Outside the file system, the model leaves out what depends on other processes, on time, or on
+kernel state it does not track. Each is either an assumption about the environment (stated here)
+or a situation that ends the run as `unsupported` before the model would claim anything.
+
+## S1. Signals are never delivered
+
+* **Linux:** a signal may arrive from another process or a terminal, from the process itself
+  (`kill`, `alarm`, timers), from a write to a pipe without reader (`SIGPIPE`), or from a fault.
+  An action that is a handler makes the process run it instead of the default action.
+* **Model:** no signal is ever delivered (`Signals.lean`). `rt_sigaction`, `rt_sigprocmask` and
+  `sigaltstack` keep and return the state as Linux does.
+* **Why this is sound:** the program is the only process acting on its world (as for the file
+  system), so no signal comes from outside: that is an assumption on the environment, like the
+  absence of concurrent writers. The calls a program could use to signal itself are not modeled
+  (`unsupported`). `SIGPIPE` cannot arise: stdout and stderr are pipes whose reader reads to the
+  end. A fault (`ebreak`, illegal instruction, misaligned atomic) kills the process unless its
+  action is a handler and the signal is not blocked (`force_sig_info_to_task` resets an ignored or
+  blocked action to `SIG_DFL`); in that case the run ends as `unsupported (signalCode n)`
+  (`World.fault`), as the model does not run handlers. Memory faults end the run as `wildAccess`.
+* **Evidence:** `Test/c/faults.c` (`c-faults-*`: default, ignored and blocked `SIGTRAP` kill the
+  process on Linux; a handler runs), `Test/c/signals.c`, `Test/c/sigflags.c`.
+
 -/
 
 namespace RV64.User.Env
